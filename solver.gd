@@ -148,17 +148,49 @@ func first_move() -> Array:
 				return [i, 0, true]
 	return []
 
-func _clear(i: int, p: int, q: int) -> bool:
-	if locked[i] or (start & once[i]) != 0:
+func _clear(i: int, p: int, q: int, state: int = start) -> bool:
+	if locked[i] or (state & once[i]) != 0:
 		return false
 	var others := 0
 	for j in length.size():
 		if j != i:
-			others |= table[j][(start >> (3 * j)) & 7]
+			others |= table[j][(state >> (3 * j)) & 7]
 	for s in range(mini(p, q), maxi(p, q) + 1):
 		if table[i][s] & others:
 			return false
 	return true
+
+# Every move of the best solution in order: [vehicle, position, via, fetched].
+# via is a square to visit first to pick up the key, or -1.
+func path() -> Array:
+	var out := []
+	var state := goal
+	while goal >= 0 and state != start:
+		out.push_front(_step_between(seen[state], state))
+		state = seen[state]
+	return out
+
+func _step_between(prev: int, next: int) -> Array:
+	var fetched := (next & KEY_BIT) != 0 and (prev & KEY_BIT) == 0
+	var who := -1
+	for i in length.size():
+		if ((next ^ prev) >> (3 * i)) & 7 or (next ^ prev) & once[i]:
+			who = i
+	for i in length.size():
+		if who >= 0 and i != who:
+			continue
+		var p: int = (prev >> (3 * i)) & 7
+		var q: int = (next >> (3 * i)) & 7
+		if not fetched:
+			return [i, q, -1, false]
+		var via := -1
+		for s in table[i].size():
+			if (table[i][s] & key_mask) != 0 and _clear(i, p, s, prev) and (via < 0 or absi(s - p) < absi(via - p)):
+				via = s
+		if via >= 0:
+			var passed := via >= mini(p, q) and via <= maxi(p, q)
+			return [i, q, -1 if passed else via, true]
+	return []
 
 func solve() -> int:
 	var result := PENDING

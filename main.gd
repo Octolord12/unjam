@@ -156,6 +156,22 @@ var stars_shown := 0
 var won_time := 0.0
 var auto_pause := true
 var save_path := SAVE_PATH
+var taught := {}             # special pieces already explained
+var freed := {}              # boss jams already rewarded
+var boss_bonus := 0
+var best_search = null       # solver working out the replay
+var best_path: Array = []
+var best_at := 0
+var best_wait := 0.0
+var best_via := false       # halfway through a trip to the key
+var owned := {}              # "paint:gold" style items bought with tips
+var worn := {"paint": "", "horn": "", "exit": ""}
+var style_tab := 0
+var trail: Array = []        # [position, velocity, colour, life, size, kind]
+var gold_sheet: ImageTexture
+var pale_sheet: ImageTexture
+var horn_player: AudioStreamPlayer
+var horn_sounds := {}
 var buttons: Array = []     # [rect, action]
 var players := {}
 
@@ -187,6 +203,8 @@ func _ready() -> void:
 	get_tree().quit_on_go_back = false
 	RenderingServer.set_default_clear_color(BG)
 	book = Levels.CLASSIC + Levels.EXPERT + Levels.SPECIAL
+	for n in Levels.BOSSES.size():
+		book[n * PER_FLOOR + PER_FLOOR - 1] = Levels.BOSSES[n]
 	dailies = Levels.DAILY.duplicate()
 	dailies.sort_custom(func(a, b): return a.par < b.par or (a.par == b.par and str(a.cars) < str(b.cars)))
 	# Fixed speckles so the asphalt does not look flat.
@@ -222,6 +240,7 @@ func _ready() -> void:
 	music.stream = song
 	music.volume_db = -12.0
 	add_child(music)
+	setup_style()
 	apply_music()
 
 func _notification(what: int) -> void:
@@ -267,12 +286,16 @@ func load_save() -> void:
 	hints_total = file.get_value("stats", "hints", 0)
 	best_streak = file.get_value("stats", "streak", 0)
 	shake_on = file.get_value("settings", "shake", true)
+	taught = file.get_value("settings", "taught", {})
+	freed = file.get_value("progress2", "freed", {})
 	best_streak = maxi(best_streak, streak)
 	sfx_on = file.get_value("settings", "sfx", true)
 	music_on = file.get_value("settings", "music", not file.get_value("settings", "muted", false))
 	wallet = file.get_value("shop", "wallet", 0)
 	perk_time = file.get_value("shop", "time", 0)
 	free_hints = file.get_value("shop", "hints", 0)
+	owned = file.get_value("shop", "owned", {})
+	worn.merge(file.get_value("shop", "worn", {}), true)
 	var kept: Dictionary = file.get_value("editor", "draft", {})
 	if not kept.is_empty() and Codes.problem(kept) == "":
 		draft = kept
@@ -296,9 +319,13 @@ func store_save() -> void:
 	file.set_value("settings", "shake", shake_on)
 	file.set_value("settings", "sfx", sfx_on)
 	file.set_value("settings", "music", music_on)
+	file.set_value("settings", "taught", taught)
+	file.set_value("progress2", "freed", freed)
 	file.set_value("shop", "wallet", wallet)
 	file.set_value("shop", "time", perk_time)
 	file.set_value("shop", "hints", free_hints)
+	file.set_value("shop", "owned", owned)
+	file.set_value("shop", "worn", worn)
 	file.set_value("editor", "draft", draft)
 	file.save(save_path)
 
@@ -348,6 +375,8 @@ func rank() -> int:
 	return at
 
 func level_name(index: int) -> String:
+	if index % PER_FLOOR == PER_FLOOR - 1:
+		return STORIES[mini(floor_of(index), STORIES.size() - 1)][0]
 	var first_expert: int = Levels.CLASSIC.size()
 	if index >= first_special():
 		var n := index - first_special()
@@ -394,6 +423,7 @@ func reset_attempt() -> void:
 	copied = false
 	sparks.clear()
 	puffs.clear()
+	trail.clear()
 	locked_for = 0.0
 
 func puzzle_key() -> String:
@@ -514,6 +544,7 @@ func drive_out() -> void:
 	hinter = null
 	search = null
 	play("leave")
+	honk(worn.horn)
 
 func finish_drive_out() -> void:
 	exit_time = -1.0
@@ -544,6 +575,11 @@ func finish_drive_out() -> void:
 		hint_key = ""  # an honest replay can earn the third star
 	var had := total_stars()
 	new_car = -1
+	boss_bonus = 0
+	if boss() >= 0 and not freed.has(boss()):
+		boss_bonus = 200 + 50 * boss()
+		freed[boss()] = true
+		wallet += boss_bonus
 	if mode == "classic":
 		stars[level] = maxi(stars[level], won_stars)
 		if best_moves[level] == 0 or moves < best_moves[level]:
@@ -620,6 +656,7 @@ func _process(delta: float) -> void:
 	for p in puffs:
 		p[1] -= delta
 	puffs = puffs.filter(func(p): return p[1] > 0.0)
+	step_trail(delta)
 	sure_time = maxf(0.0, sure_time - delta)
 	if sure_time == 0.0:
 		sure = ""
@@ -638,6 +675,8 @@ func _process(delta: float) -> void:
 		if stars_shown < won_stars and won_time > 0.35 * (stars_shown + 1):
 			stars_shown += 1
 			play("arrive")
+	elif screen == "replay":
+		update_replay(delta)
 	queue_redraw()
 
 # Cars ease into place on a spring, and thud when they meet something.
@@ -679,6 +718,7 @@ func update_play(delta: float) -> void:
 		exit_time += delta
 		if exit_time > EXIT_TIME * 0.25:
 			puff(board.cars[0], 1.0, exit_offset())
+			emit_trail()
 		if exit_time >= EXIT_TIME:
 			finish_drive_out()
 		return
@@ -802,8 +842,12 @@ func slide(index: int, amount: int) -> bool:
 	var car: Dictionary = board.cars[index]
 	var had_key: bool = board.has_key
 	var had_moved: bool = car.used
+	var learned := lesson()
 	if not board.move(index, amount):
 		return false
+	if learned != "":
+		taught[learned] = true
+		store_save()
 	var fetched: bool = board.has_key and not had_key
 	if not history.is_empty() and history.back()[0] == index:
 		var entry: Array = history.back()
@@ -877,6 +921,10 @@ func reset_progress() -> void:
 	wallet = 0
 	perk_time = 0
 	free_hints = 0
+	owned.clear()
+	worn = {"paint": "", "horn": "", "exit": ""}
+	taught.clear()
+	freed.clear()
 	sfx_on = kept[0]
 	music_on = kept[1]
 	shake_on = kept[2]
@@ -1091,7 +1139,7 @@ func do_action(action: String) -> void:
 	match action:
 		"end":
 			end_shift()
-		"levels", "howto", "menu", "garage", "stats", "pick", "shop", "editor":
+		"levels", "howto", "menu", "garage", "stats", "pick", "shop", "editor", "style", "collection":
 			confirm_reset = false
 			page = 0
 			if action == "levels":
@@ -1124,6 +1172,11 @@ func do_action(action: String) -> void:
 			ask_hint()
 		"restart":
 			restart()
+		"watch":
+			watch_best()
+		"back":
+			screen = "won"
+			locked_for = 0.3
 		"next":
 			if level + 1 < book.size() and unlocked(level + 1):
 				start_level(level + 1)
@@ -1161,7 +1214,14 @@ func do_action(action: String) -> void:
 			DisplayServer.clipboard_set(share_text())
 			copied = true
 		_:
-			if action.begins_with("car:"):
+			if action.begins_with("tab:"):
+				style_tab = int(action.get_slice(":", 1))
+				screen = "style"
+			elif action.begins_with("style:"):
+				pick_style(action.get_slice(":", 1), action.get_slice(":", 2))
+			elif action.begins_with("hear:"):
+				honk(action.get_slice(":", 1))
+			elif action.begins_with("car:"):
 				car_choice = int(action.get_slice(":", 1))
 				store_save()
 			elif action.begins_with("practice:"):
@@ -1170,6 +1230,357 @@ func do_action(action: String) -> void:
 				editor_action(action)
 			elif action.begins_with("level:"):
 				start_level(int(action.get_slice(":", 1)))
+
+# --- Best solution replay ----------------------------------------------------
+
+func puzzle_data() -> Dictionary:
+	match mode:
+		"daily": return daily_puzzle(level)
+		"practice": return practice_data
+		"custom": return custom_data
+	return book[level]
+
+# Park the jam as it started and let the solver drive it perfectly.
+func watch_best() -> void:
+	var skin: int = board.cars[0].skin
+	load_board(puzzle_data())
+	dress(skin)
+	exit_time = -1.0
+	wiggle_time = 0.0
+	puffs.clear()
+	sparks.clear()
+	best_path = []
+	best_at = 0
+	best_wait = 0.9
+	best_via = false
+	best_search = Solver.new()
+	best_search.limit = 400000
+	best_search.setup(board)
+	screen = "replay"
+
+func update_replay(delta: float) -> void:
+	for i in board.cars.size():
+		var parked: Dictionary = board.cars[i]
+		parked.born = minf(1.0, parked.born + delta * 3.0)
+		if not (i == 0 and exit_time >= 0.0):
+			ease_car(parked, delta)
+	if exit_time >= 0.0:
+		if exit_time > EXIT_TIME * 0.25 and exit_time < EXIT_TIME:
+			emit_trail()
+		exit_time = minf(EXIT_TIME, exit_time + delta)
+		return
+	if best_search != null:
+		if think(best_search, 6000) == Solver.PENDING:
+			return
+		best_path = best_search.path()
+		best_search = null
+	best_wait -= delta
+	if best_wait > 0.0 or best_path.is_empty():
+		return
+	if best_at >= best_path.size():
+		exit_time = 0.0
+		play("leave")
+		return
+	var step: Array = best_path[best_at]
+	var car: Dictionary = board.cars[step[0]]
+	if step[3]:
+		board.has_key = true
+		burst(key_point(), 16)
+		play("arrive")
+	car.used = true
+	board.active = step[0]
+	play("slide")
+	if step[2] >= 0 and not best_via:
+		# Off to the key first, then on to where it parks.
+		best_via = true
+		car.pos = step[2]
+		best_wait = 0.45
+		return
+	car.pos = step[1]
+	best_via = false
+	best_at += 1
+	best_wait = 0.75
+
+func draw_replay() -> void:
+	draw_backdrop()
+	words(50, "BEST SOLUTION", 18, GOLD)
+	words(84, level_name(level) if mode == "classic" else "WATCH CLOSELY", 10, DIM)
+	var shown := mini(best_at + (1 if best_via else 0), best_path.size())
+	words(116, "MOVE %d OF %d" % [shown, par], 12)
+	draw_lot()
+	if best_search != null:
+		words(496, "THINKING...", 11, DIM)
+	elif best_path.is_empty():
+		words(496, "COULD NOT WORK IT OUT", 11, DIM)
+	elif exit_time >= EXIT_TIME:
+		words(496, "OUT IN %d MOVES!" % par, 14, GREEN)
+	words(514, "YOU TOOK %d" % moves, 10, DIM)
+	button(Rect2(24, 530, 150, 40), "AGAIN", "watch")
+	button(Rect2(186, 530, 150, 40), "BACK", "back", BLUE)
+
+# --- Style shop --------------------------------------------------------------
+
+const STYLE_KINDS := ["paint", "horn", "exit"]
+# [id, name, price] in the order the shop lists them.
+const STYLE := {
+	"paint": [["", "STOCK", 0], ["stripes", "STRIPES", 200], ["checker", "CHECKER", 300], ["flames", "FLAMES", 450], ["rainbow", "RAINBOW", 800], ["gold", "SOLID GOLD", 1500]],
+	"horn": [["", "NO HORN", 0], ["beep", "BEEP BEEP", 150], ["clown", "CLOWN", 250], ["truck", "BIG TRUCK", 400], ["fanfare", "FANFARE", 600]],
+	"exit": [["", "PLAIN", 0], ["smoke", "BURNOUT", 200], ["fire", "FIRE TRAIL", 450], ["stars", "STARDUST", 600], ["rainbow", "RAINBOW ROAD", 900]],
+}
+# Each horn is a list of [pitch in Hz, seconds]; 0 is a gap.
+const HORNS := {
+	"beep": [[440, 0.11], [0, 0.06], [440, 0.18]],
+	"clown": [[330, 0.14], [247, 0.3]],
+	"truck": [[165, 0.65]],
+	"fanfare": [[392, 0.1], [523, 0.1], [659, 0.1], [784, 0.3]],
+}
+const BANDS := [Color("e5635b"), Color("f29f4b"), Color("ffd166"), Color("6fbf73"), Color("5aa9e6"), Color("b77bff")]
+
+func setup_style() -> void:
+	gold_sheet = recolour(Color("3d2600"), Color("ffd83d"))
+	pale_sheet = recolour(Color("15161c"), Color.WHITE)
+	horn_player = AudioStreamPlayer.new()
+	horn_player.volume_db = -10.0
+	add_child(horn_player)
+	for id in HORNS:
+		horn_sounds[id] = horn_stream(HORNS[id])
+
+# A copy of the car sprites shaded from one colour to another.
+func recolour(dark: Color, light: Color) -> ImageTexture:
+	var image := SHEET.get_image()
+	if image.is_compressed():
+		image.decompress()
+	image.convert(Image.FORMAT_RGBA8)
+	for car in CARS:
+		var area := Rect2i(car.rect)
+		for x in range(area.position.x, area.end.x):
+			for y in range(area.position.y, area.end.y):
+				var c := image.get_pixel(x, y)
+				if c.a > 0.0:
+					var shade := dark.lerp(light, clampf(c.get_luminance() * 1.3, 0.0, 1.0))
+					image.set_pixel(x, y, Color(shade, c.a))
+	return ImageTexture.create_from_image(image)
+
+func horn_stream(notes: Array) -> AudioStreamWAV:
+	var rate := 22050
+	var data := PackedByteArray()
+	for note in notes:
+		var count := int(rate * note[1])
+		var start := data.size()
+		data.resize(start + count * 2)
+		for i in count:
+			var t := float(i) / rate
+			var wave := 0.0
+			if note[0] > 0:
+				# Two square waves a third apart sound like a car horn.
+				wave = signf(sin(TAU * note[0] * t)) + signf(sin(TAU * note[0] * 1.26 * t))
+			var edge := minf(1.0, minf(i, count - i) / 200.0)
+			data.encode_s16(start + i * 2, int(wave * edge * 6000.0))
+	var stream := AudioStreamWAV.new()
+	stream.format = AudioStreamWAV.FORMAT_16_BITS
+	stream.mix_rate = rate
+	stream.data = data
+	return stream
+
+func honk(id: String) -> void:
+	if sfx_on and horn_sounds.has(id):
+		horn_player.stream = horn_sounds[id]
+		horn_player.play()
+
+func has_style(kind: String, id: String) -> bool:
+	return id == "" or owned.has(kind + ":" + id)
+
+func style_total() -> int:
+	var count := 0
+	for kind in STYLE_KINDS:
+		count += STYLE[kind].size() - 1
+	return count
+
+# Buy it if it is new and affordable, then put it on.
+func pick_style(kind: String, id: String) -> void:
+	for item in STYLE[kind]:
+		if item[0] != id:
+			continue
+		if not has_style(kind, id):
+			if wallet < item[2]:
+				return
+			wallet -= item[2]
+			owned[kind + ":" + id] = true
+			play("served")
+		worn[kind] = id
+		if kind == "horn":
+			honk(id)
+		store_save()
+
+# The gold-boxed car, wearing whatever paint is on. Nose points up.
+func draw_painted(skin: int, box: Rect2, paint: String) -> void:
+	var at := box.position
+	var w := box.size.x
+	var h := box.size.y
+	match paint:
+		"gold":
+			draw_texture_rect_region(gold_sheet, box, CARS[skin].rect)
+			var glint := fmod(clock * 0.7, 1.0)
+			draw_star(at + Vector2(w * 0.7, h * glint), 1.5 + 3.0 * sin(glint * PI), true)
+		"rainbow":
+			draw_texture_rect_region(pale_sheet, box, CARS[skin].rect, Color.from_hsv(fmod(clock * 0.3, 1.0), 0.6, 1.0))
+		_:
+			draw_car_art(skin, box)
+	match paint:
+		"stripes":
+			for x in [0.32, 0.56]:
+				draw_rect(Rect2(at + Vector2(w * x, h * 0.06), Vector2(w * 0.12, h * 0.88)), Color(1, 1, 1, 0.85))
+		"checker":
+			for i in 4:
+				for j in 4:
+					var colour := Color.WHITE if (i + j) % 2 == 0 else Color("15161c")
+					draw_rect(Rect2(at + Vector2(w * 0.24 + i * w * 0.13, h * 0.38 + j * h * 0.075), Vector2(w * 0.13, h * 0.075)), colour)
+		"flames":
+			for layer in [[Color("e5482f"), 1.0], [Color("ffd166"), 0.6]]:
+				for x in [0.28, 0.5, 0.72]:
+					var tip: float = h * (0.12 + (0.5 if x == 0.5 else 0.36) * layer[1])
+					draw_colored_polygon(PackedVector2Array([at + Vector2(w * (x - 0.12), h * 0.12), at + Vector2(w * (x + 0.12), h * 0.12), at + Vector2(w * x, tip)]), layer[0])
+
+# The winner leaves something behind as it goes.
+func emit_trail() -> void:
+	var kind: String = worn.exit
+	if kind == "":
+		return
+	var car: Dictionary = board.cars[0]
+	var rect := car_rect(car, car.show + exit_offset())
+	var rear := Vector2(minf(rect.position.x + 8.0, 352.0), rect.get_center().y)
+	if kind == "rainbow":
+		for i in BANDS.size():
+			trail.append([rear + Vector2(-14, -18 + i * 6), Vector2.ZERO, BANDS[i], 0.8, 6.0, kind])
+		return
+	for i in 3:
+		var from := rear + Vector2(rng.randf_range(-8, 4), rng.randf_range(-14, 14))
+		var push := Vector2(rng.randf_range(-90, -10), rng.randf_range(-40, 40))
+		if kind == "smoke":
+			trail.append([from, push, Color("d5d9e0"), rng.randf_range(0.5, 0.9), 6.0, kind])
+		elif kind == "fire":
+			var colour: Color = [Color("e5482f"), Color("f29f4b"), Color("ffd166")][i]
+			trail.append([from, push * 0.5, colour, rng.randf_range(0.3, 0.7), 12.0, kind])
+		else:
+			trail.append([from, push + Vector2(0, -60), GOLD, rng.randf_range(0.7, 1.2), 9.0, kind])
+
+func step_trail(delta: float) -> void:
+	for t in trail:
+		t[0] += t[1] * delta
+		if t[5] == "stars":
+			t[1].y += 220.0 * delta
+		t[3] -= delta
+	trail = trail.filter(func(t): return t[3] > 0.0)
+
+func draw_trail() -> void:
+	for t in trail:
+		var fade_out := minf(1.0, t[3] * 2.0)
+		if t[5] == "stars":
+			draw_star(t[0], maxf(2.0, t[4] * fade_out), true)
+		elif t[5] == "smoke":
+			draw_circle(t[0], t[4] + (1.0 - t[3]) * 8.0, Color(t[2], fade_out * 0.5))
+		elif t[5] == "rainbow":
+			draw_rect(Rect2(t[0], Vector2(24, t[4])), Color(t[2], fade_out))
+		else:
+			var size: float = t[4] * fade_out
+			draw_rect(Rect2(t[0] - Vector2(size, size) / 2, Vector2(size, size)), t[2])
+
+# A small picture of one item, for the shop rows and the collection.
+func draw_item(kind: String, id: String, at: Vector2, lit: bool = true) -> void:
+	var dim := Color("2b2f38")
+	if kind == "paint":
+		var skin := maxi(car_choice, 0)
+		var size: Vector2 = CARS[skin].rect.size * 4.2
+		var box := Rect2(at - size / 2, size)
+		if lit:
+			draw_painted(skin, box, id)
+		else:
+			draw_car_art(skin, box, Color(0.18, 0.18, 0.2))
+	elif kind == "horn":
+		var colour: Color = dim if not lit else {"": GREY, "beep": GREEN, "clown": RED, "truck": DIM, "fanfare": GOLD}[id]
+		draw_circle(at + Vector2(-14, 0), 9.0, colour)
+		draw_colored_polygon(PackedVector2Array([at + Vector2(-12, -5), at + Vector2(12, -16), at + Vector2(12, 16), at + Vector2(-12, 5)]), colour)
+		if lit and id != "":
+			for r in [20.0, 27.0]:
+				draw_arc(at, r, -0.5, 0.5, 8, colour, 3.0)
+	else:
+		var colours: Array = {"": [GREY], "smoke": [Color("d5d9e0")], "fire": [Color("e5482f"), Color("f29f4b"), GOLD], "stars": [GOLD], "rainbow": BANDS}[id]
+		if id == "stars":
+			for p in [Vector3(-14, 6, 6), Vector3(0, -8, 9), Vector3(14, 8, 7)]:
+				draw_star(at + Vector2(p.x, p.y), p.z, lit)
+		elif id == "smoke" or id == "fire":
+			for i in 5:
+				draw_circle(at + Vector2(-18 + i * 8, sin(i * 2.0) * 5.0), 3.0 + i * 1.4, dim if not lit else colours[i % colours.size()])
+		else:
+			for i in colours.size():
+				var tall := 24.0 / colours.size()
+				draw_rect(Rect2(at + Vector2(-24, -12 + i * tall), Vector2(48, tall)), dim if not lit else colours[i])
+
+func draw_style() -> void:
+	words(46, "STYLE SHOP", 18, GOLD)
+	words(74, "TIP JAR $%d" % wallet, 14, GREEN)
+	words(94, "EARN TIPS IN VALET RUSH", 9, DIM)
+	for i in 3:
+		button(Rect2(24 + i * 106, 108, 100, 34), ["PAINT", "HORNS", "EXITS"][i], "tab:%d" % i, BLUE if style_tab == i else GREY)
+	var kind: String = STYLE_KINDS[style_tab]
+	for i in STYLE[kind].size():
+		var item: Array = STYLE[kind][i]
+		var id: String = item[0]
+		var y: int = 156 + i * 68
+		draw_rect(Rect2(24, y, 312, 62), Color("262a34"))
+		draw_item(kind, id, Vector2(58, y + 31))
+		words(y + 36, item[1], 10, Color.WHITE, 90, 140, HORIZONTAL_ALIGNMENT_LEFT)
+		if kind == "horn" and id != "":
+			buttons.append([Rect2(24, y, 200, 62), "hear:" + id])
+		var label := "BUY $%d" % item[2]
+		var colour := ORANGE
+		if worn[kind] == id:
+			label = "ON"
+			colour = Color("5b7f45")
+		elif has_style(kind, id):
+			label = "USE"
+			colour = BLUE
+		button(Rect2(232, y + 12, 96, 38), label, "style:%s:%s" % [kind, id], colour, has_style(kind, id) or wallet >= item[2])
+	if kind == "horn":
+		words(512, "TAP A HORN TO HEAR IT", 9, DIM)
+	button(Rect2(90, 576, 180, 44), "BACK", "shop")
+
+# Everything bought so far, hung up in your own garage.
+func draw_collection() -> void:
+	words(46, "MY GARAGE", 18, GOLD)
+	words(72, "%d/%d COLLECTED" % [owned.size(), style_total()], 10, GREEN if owned.size() == style_total() else DIM)
+	draw_rect(Rect2(12, 86, 336, 270), Color("2a2f3a"))
+	draw_rect(Rect2(12, 356, 336, 208), Color("3a3f4a"))
+	var titles := {"horn": [104, "HORNS"], "exit": [190, "EXITS"], "paint": [276, "PAINT JOBS"]}
+	for kind in titles:
+		words(titles[kind][0], titles[kind][1], 9, DIM, 24, 312, HORIZONTAL_ALIGNMENT_LEFT)
+		var count: int = STYLE[kind].size() - 1
+		var wide := 324.0 / count
+		for i in count:
+			var item: Array = STYLE[kind][i + 1]
+			var id: String = item[0]
+			var has := has_style(kind, id)
+			var slot := Rect2(18 + i * wide, titles[kind][0] + 8, wide - 4, 62)
+			draw_rect(slot, Color(0, 0, 0, 0.3))
+			if worn[kind] == id:
+				draw_rect(slot, GOLD, false, 2.0)
+			draw_item(kind, id, slot.get_center() - Vector2(0, 0 if has else 8), has)
+			if not has:
+				words(slot.end.y - 6, "$%d" % item[2], 8, DIM, slot.position.x, slot.size.x)
+			var action := "style:%s:%s" % [kind, id]
+			# Tapping the one that is on takes it off again.
+			if worn[kind] == id:
+				action = "style:%s:" % kind
+			buttons.append([slot, action if has else "tab:%d" % STYLE_KINDS.find(kind)])
+	# Your car, parked in the middle of it all.
+	words(386, "YOUR CAR", 9, DIM)
+	for x in [118.0, 236.0]:
+		draw_rect(Rect2(x, 398, 6, 150), GOLD)
+	var skin := maxi(car_choice, 0)
+	var size: Vector2 = CARS[skin].rect.size * 11
+	draw_painted(skin, Rect2(Vector2(180, 472) - size / 2, size), worn.paint)
+	button(Rect2(24, 576, 150, 44), "BACK", "garage")
+	button(Rect2(186, 576, 150, 44), "SHOP", "style", ORANGE)
 
 # --- Input -------------------------------------------------------------------
 
@@ -1202,7 +1613,8 @@ func key(code: int) -> void:
 		match screen:
 			"play": do_action("pause" if mode == "valet" else leave_action())
 			"pause": do_action("resume")
-			"levels", "howto", "won", "over", "garage", "stats", "pick", "shop", "editor", "code": do_action("menu")
+			"replay": do_action("back")
+			"levels", "howto", "won", "over", "garage", "stats", "pick", "shop", "editor", "code", "style", "collection": do_action("menu")
 		return
 	if code == KEY_P and mode == "valet" and screen in ["play", "pause"]:
 		do_action("pause" if screen == "play" else "resume")
@@ -1363,7 +1775,9 @@ func draw_vehicle(car: Dictionary, rect: Rect2, customer: bool) -> void:
 	draw_set_transform(rect.get_center() + Vector2(3, 4), angle, grow)
 	draw_rect(Rect2(-18, -length / 2 + 3, 36, length - 6), Color(0, 0, 0, 0.3))
 	draw_set_transform(rect.get_center(), angle, grow)
-	if car.len == 3:
+	if customer and boss() >= 0:
+		draw_story_car(length, STORIES[boss()])
+	elif car.len == 3:
 		# The Random Race truck, which is drawn in code.
 		var s := Vector2(4.4, length / 22.0)
 		var part := func(x, y, w, h, color): draw_rect(Rect2(Vector2(x, y) * s, Vector2(w, h) * s), color)
@@ -1375,7 +1789,11 @@ func draw_vehicle(car: Dictionary, rect: Rect2, customer: bool) -> void:
 		part.call(-3, -10, 6, 2, Color(0.6, 0.85, 0.95))
 	else:
 		var width := 44.0 if CARS[car.skin].rect.size.x > 6 else 38.0
-		draw_car_art(car.skin, Rect2(-width / 2, -length / 2, width, length))
+		var box := Rect2(-width / 2, -length / 2, width, length)
+		if customer:
+			draw_painted(car.skin, box, worn.paint)
+		else:
+			draw_car_art(car.skin, box)
 	draw_set_transform(Vector2.ZERO)
 	if customer:
 		var pulse := 0.75 + 0.25 * sin(clock * 5.0)
@@ -1441,8 +1859,8 @@ func draw_badge(kind: int, rect: Rect2, locked: bool, spent: bool) -> void:
 			words(at.y + 6, "1", 12, Color.WHITE, at.x - 9, 20)
 
 func draw_lot() -> void:
-	draw_rect(Rect2(ORIGIN, Vector2(SIDE, SIDE)).grow(8), Color("5b6270"))
-	draw_rect(Rect2(ORIGIN, Vector2(SIDE, SIDE)), Color("32363f"))
+	draw_rect(Rect2(ORIGIN, Vector2(SIDE, SIDE)).grow(8), look()[3])
+	draw_rect(Rect2(ORIGIN, Vector2(SIDE, SIDE)), look()[2])
 	for i in specks.size():
 		draw_rect(Rect2(specks[i], Vector2(2, 2)), Color(1, 1, 1, 0.05) if i % 2 == 0 else Color(0, 0, 0, 0.18))
 	for i in range(1, 6):
@@ -1454,9 +1872,10 @@ func draw_lot() -> void:
 			draw_rect(Rect2(at - Vector2(2, 2), Vector2(4, 4)), Color(1, 1, 1, 0.14))
 	# The one exit, with arrows pointing the way out.
 	var gap := ORIGIN + Vector2(SIDE, Board.EXIT_ROW * CELL)
-	draw_rect(Rect2(gap, Vector2(12, CELL)), Color("32363f"))
+	draw_rect(Rect2(gap, Vector2(12, CELL)), look()[2])
 	draw_rect(Rect2(gap + Vector2(8, 0), Vector2(4, CELL)), GREEN)
 	draw_oneway(board.oneway)
+	draw_route()
 	if not board.has_key:
 		draw_key(key_point() + Vector2(0, 2.0 * sin(clock * 5.0)))
 	var bob := 2.0 * sin(clock * 4.0)
@@ -1482,8 +1901,258 @@ func draw_lot() -> void:
 			draw_star(crown.get_center(), 13, true)
 		if i == wiggle and wiggle_time > 0.0:
 			draw_arrows(car)
+	draw_floor_fx()
 	if not hint.is_empty():
 		draw_hint()
+	draw_lesson()
+
+# One look per garage floor: sky top, sky bottom, asphalt, kerb, accent, effect.
+const FLOOR_LOOKS := [
+	[Color("232936"), Color("1e2129"), Color("32363f"), Color("5b6270"), Color("ffd166"), "road"],
+	[Color("33291f"), Color("211d1a"), Color("403a33"), Color("8a7a64"), Color("e0b27a"), "pillars"],
+	[Color("2b2a20"), Color("1c1d18"), Color("39382f"), Color("c9a227"), Color("ffcc33"), "hazard"],
+	[Color("101a3a"), Color("232042"), Color("2a3048"), Color("5865a0"), Color("8fb4ff"), "city"],
+	[Color("3a1418"), Color("1d1216"), Color("36282c"), Color("a5484a"), Color("ff7a6b"), "speed"],
+	[Color("23547a"), Color("1d2b40"), Color("34434f"), Color("8fb8d6"), Color("bfe4ff"), "clouds"],
+	[Color("2c1747"), Color("191028"), Color("352a45"), Color("c9a227"), Color("e6c6ff"), "sparkle"],
+	[Color("6e2f55"), Color("2a1a33"), Color("3d3038"), Color("e08a55"), Color("ffb073"), "sunset"],
+	[Color("0d0e10"), Color("08090a"), Color("2a2b2c"), Color("4a4d50"), Color("9fb59a"), "dark"],
+	[Color("07202a"), Color("140c28"), Color("16232c"), Color("19e0d0"), Color("5ffff0"), "neon"],
+	[Color("1a222b"), Color("12161b"), Color("2b3138"), Color("6d5f57"), Color("9ec3dd"), "rain"],
+]
+const PLAIN_LOOK := [Color("1e2129"), Color("1e2129"), Color("32363f"), Color("5b6270"), Color("ffd166"), ""]
+
+# Only the floor-by-floor levels are themed; every other mode keeps the plain lot.
+func theme_floor() -> int:
+	if mode == "classic" and screen in ["play", "won", "replay"]:
+		return mini(floor_of(level), FLOOR_LOOKS.size() - 1)
+	return -1
+
+func look() -> Array:
+	var n := theme_floor()
+	return FLOOR_LOOKS[n] if n >= 0 else PLAIN_LOOK
+
+# A number from 0 to 1 that stays the same for each i, for scattering scenery.
+func scatter(i: int, salt: int) -> float:
+	return fposmod(sin(i * 12.9898 + salt * 78.233) * 43758.5453, 1.0)
+
+func draw_backdrop() -> void:
+	var n := theme_floor()
+	if n < 0:
+		return
+	var l := look()
+	var accent: Color = l[4]
+	draw_polygon(PackedVector2Array([Vector2.ZERO, Vector2(360, 0), Vector2(360, 640), Vector2(0, 640)]), PackedColorArray([l[0], l[0], l[1], l[1]]))
+	match l[5]:
+		"road":
+			for i in 10:
+				draw_rect(Rect2(fposmod(i * 40.0 - clock * 30.0, 400.0) - 40.0, 629, 22, 4), Color(accent, 0.5))
+		"pillars":
+			for x in [0.0, 348.0]:
+				draw_rect(Rect2(x, 0, 12, 640), Color("6b5f4e"))
+				for y in range(150, 460, 40):
+					draw_rect(Rect2(x, y, 12, 14), Color(accent, 0.55))
+		"hazard":
+			for y in [0.0, 631.0]:
+				for i in 20:
+					var x := i * 20.0
+					draw_colored_polygon(PackedVector2Array([Vector2(x, y), Vector2(x + 10, y), Vector2(x + 2, y + 9), Vector2(x - 8, y + 9)]), accent)
+		"city":
+			for i in 46:
+				var lit := 0.25 + 0.2 * sin(clock * (0.5 + scatter(i, 3)) + i)
+				# Keep the windows to the edges and the foot of the screen.
+				var at := Vector2(scatter(i, 1) * 354.0, 468.0 + scatter(i, 2) * 164.0)
+				if i % 2 == 0:
+					at = Vector2(3.0 if i % 4 == 0 else 352.0, scatter(i, 2) * 634.0)
+				draw_rect(Rect2(at, Vector2(5, 7)), Color("ffe9a0", lit))
+		"speed":
+			for i in 22:
+				var x := fposmod(scatter(i, 1) * 460.0 + clock * (90.0 + 160.0 * scatter(i, 3)), 460.0) - 60.0
+				draw_line(Vector2(x, scatter(i, 2) * 640.0), Vector2(x + 36, scatter(i, 2) * 640.0), Color(accent, 0.2), 2.0)
+		"clouds":
+			for i in 7:
+				var at := Vector2(fposmod(scatter(i, 1) * 480.0 + clock * (5.0 + 6.0 * scatter(i, 3)), 480.0) - 60.0, scatter(i, 2) * 620.0)
+				for k in 3:
+					draw_circle(at + Vector2(k * 18.0, -7.0 if k == 1 else 0.0), 15.0, Color(1, 1, 1, 0.07))
+		"sparkle":
+			for i in 40:
+				var at := Vector2(scatter(i, 1) * 360.0, scatter(i, 2) * 640.0)
+				var size := 4.0 * maxf(0.0, sin(clock * (1.0 + scatter(i, 3)) + i * 2.0))
+				draw_line(at - Vector2(size, 0), at + Vector2(size, 0), Color("ffe08a", 0.7), 1.5)
+				draw_line(at - Vector2(0, size), at + Vector2(0, size), Color("ffe08a", 0.7), 1.5)
+		"sunset":
+			draw_circle(Vector2(316, 92), 38.0, Color("ff9a52", 0.55))
+			for i in 4:
+				draw_rect(Rect2(274, 94 + i * 9, 84, 2 + i), Color(l[0], 0.9))
+		"dark":
+			# A tired strip light that flickers now and then.
+			var glow := 0.3 if fmod(clock, 3.7) > 0.12 else 0.08
+			draw_rect(Rect2(110, 1, 140, 4), Color(accent, glow * 2.0))
+			draw_colored_polygon(PackedVector2Array([Vector2(110, 5), Vector2(250, 5), Vector2(330, 140), Vector2(30, 140)]), Color(accent, glow * 0.25))
+		"neon":
+			var pulse := 0.6 + 0.4 * sin(clock * 3.0)
+			for x in [3.0, 357.0]:
+				draw_line(Vector2(x, 10), Vector2(x, 630), Color("ff3fb4", pulse), 3.0)
+		"rain":
+			for i in 70:
+				var at := Vector2(scatter(i, 1) * 380.0, fposmod(scatter(i, 2) * 660.0 + clock * (260.0 + 120.0 * scatter(i, 3)), 660.0) - 10.0)
+				draw_line(at, at + Vector2(-3, 11), Color(accent, 0.28), 1.0)
+	words(18, "F%d %s%s" % [n + 1, FLOOR_NAMES[n], " - BOSS" if boss() >= 0 else ""], 10, accent)
+
+# Effects that sit on the lot itself, over the parked cars.
+func draw_floor_fx() -> void:
+	var fx: String = look()[5]
+	if fx == "neon":
+		var pulse := 0.55 + 0.45 * sin(clock * 3.0)
+		draw_rect(Rect2(ORIGIN, Vector2(SIDE, SIDE)).grow(8), Color("5ffff0", pulse), false, 2.0)
+		draw_rect(Rect2(ORIGIN, Vector2(SIDE, SIDE)).grow(12), Color("ff3fb4", 1.0 - pulse * 0.5), false, 2.0)
+	elif fx == "dark":
+		# The vault is dim; light follows the gold car and your finger.
+		var lamps := [car_rect(board.cars[0], board.cars[0].show).get_center(), get_local_mouse_position()]
+		for x in 24:
+			for y in 24:
+				var at := ORIGIN + Vector2(x, y) * 13.0
+				var near := minf(lamps[0].distance_to(at + Vector2(6, 6)), lamps[1].distance_to(at + Vector2(6, 6)))
+				var shade := clampf((near - 55.0) / 100.0, 0.0, 1.0) * 0.55
+				if shade > 0.0:
+					draw_rect(Rect2(at, Vector2(13, 13)), Color(0, 0, 0, shade))
+
+# The story car at the top of each floor: name, story, body colour, trim colour.
+const STORIES := [
+	["THE LIMO", "LATE FOR THE GALA!", Color("22232b"), Color("c9ccd6")],
+	["THE WEDDING CAR", "THE BRIDE IS WAITING!", Color("f2f0ea"), Color("ff8fb1")],
+	["THE SCOOP VAN", "THE ICE CREAM IS MELTING!", Color("ffb3c7"), Color("8fe3d0")],
+	["THE PROM LIMO", "THE DANCE STARTS AT EIGHT!", Color("6a3fa0"), Color("ffd166")],
+	["THE TOUR BUS", "THE BAND IS ON AT NINE!", Color("c23b3b"), Color("f2f0ea")],
+	["THE PARADE FLOAT", "THE PARADE HAS STARTED!", Color("2aa79b"), Color("ffd166")],
+	["THE MAYOR", "A SPEECH IN FIVE MINUTES!", Color("1f2f5c"), Color("e5635b")],
+	["THE MOVIE STAR", "THE PREMIERE CAN'T WAIT!", Color("d8a825"), Color("fff3c4")],
+	["THE BANK VAN", "THE VAULT SHUTS SOON!", Color("3f7a4a"), Color("c9ccd6")],
+	["THE PIZZA VAN", "FORTY PIES GOING COLD!", Color("e0782f"), Color("fff3c4")],
+	["THE CHAMPIONS", "THE TROPHY IS ON BOARD!", Color("aab4c4"), Color("ffd166")],
+]
+
+# Which story is on screen, or -1 when this is not a boss jam.
+func boss() -> int:
+	if mode == "classic" and screen in ["play", "won", "replay"] and level % PER_FLOOR == PER_FLOOR - 1:
+		return mini(floor_of(level), STORIES.size() - 1)
+	return -1
+
+# Three spaces long, nose at the top, drawn in code like the truck.
+func draw_story_car(length: float, story: Array) -> void:
+	var s := Vector2(4.4, length / 22.0)
+	var part := func(x, y, w, h, color): draw_rect(Rect2(Vector2(x, y) * s, Vector2(w, h) * s), color)
+	var body: Color = story[2]
+	var trim: Color = story[3]
+	var glass := Color("9ad9f2")
+	for y in [-9.0, 5.0]:
+		part.call(-5.6, y, 1.2, 4, Color("101014"))
+		part.call(4.4, y, 1.2, 4, Color("101014"))
+	part.call(-4, -11, 8, 22, body)
+	part.call(-5, -10, 10, 20, body)
+	part.call(-3.5, -6.5, 7, 2.5, glass)
+	part.call(-3.5, 8, 7, 1.2, glass)
+	for i in 3:
+		part.call(-4.4, -2.5 + i * 3.2, 1.4, 2.2, glass)
+		part.call(3.0, -2.5 + i * 3.2, 1.4, 2.2, glass)
+	part.call(-0.7, -11, 1.4, 4, trim)
+	part.call(-2, -2.5, 4, 8.8, trim)
+	part.call(-1, -1.5, 2, 6.8, body)
+	part.call(-4, -11, 2, 0.8, Color("fff2b0"))
+	part.call(2, -11, 2, 0.8, Color("fff2b0"))
+	part.call(-4, 10.2, 2, 0.8, Color("e5635b"))
+	part.call(2, 10.2, 2, 0.8, Color("e5635b"))
+
+# The open road ahead of the gold car lights up, brighter once it can leave.
+func draw_route() -> void:
+	var car: Dictionary = board.cars[0]
+	var front: int = car.pos + car.len
+	var open: int = board.slide_range(0).y
+	var clear := front + open == Board.SIZE
+	for i in open:
+		var glow := 0.32 + 0.12 * sin(clock * 5.0 - i * 1.2)
+		if clear:
+			glow += 0.18
+		var at := ORIGIN + Vector2(front + i, Board.EXIT_ROW) * CELL
+		draw_rect(Rect2(at, Vector2(CELL, CELL)).grow(-3), Color(GOLD, glow))
+
+const LESSONS := {
+	"key": ["DRIVE ANY CAR OVER THE KEY", "TO UNLOCK THE PADLOCK"],
+	"oneway": ["ARROW LANES ARE ONE WAY", "NO BACKING UP IN THERE"],
+	"once": ["A CAR MARKED 1", "ONLY MOVES ONCE"],
+}
+
+# The special piece to explain right now, or "" once the player knows it.
+func lesson() -> String:
+	if screen != "play" or mode == "valet" or not history.is_empty() or exit_time >= 0.0:
+		return ""
+	if board.key >= 0 and not board.has_key and not taught.has("key"):
+		return "key"
+	if not board.oneway.is_empty() and not taught.has("oneway"):
+		return "oneway"
+	if board.cars.any(func(c): return c.kind == Board.ONCE) and not taught.has("once"):
+		return "once"
+	return ""
+
+# Where the finger starts and ends. It only drags cars that can slide straight
+# back, so copying it never spoils the puzzle.
+func lesson_path(what: String) -> Array:
+	if what == "key":
+		var best := [key_point(), key_point()]
+		var short := Board.SIZE
+		for i in board.cars.size():
+			var car: Dictionary = board.cars[i]
+			if car.kind != Board.PLAIN or board.lane_dir(car) != 0:
+				continue
+			var r: Vector2i = board.slide_range(i)
+			for amount in range(r.x, r.y + 1):
+				if amount == 0 or absi(amount) >= short:
+					continue
+				for p in range(mini(car.pos, car.pos + amount), maxi(car.pos, car.pos + amount) + car.len):
+					var cell: Vector2i = Board._cell(car, p)
+					if cell.y * Board.SIZE + cell.x == board.key:
+						short = absi(amount)
+						best = [car_rect(car, car.pos).get_center(), car_rect(car, car.pos + amount).get_center()]
+		return best
+	if what == "oneway":
+		var l: Array = board.oneway[0]
+		var from := 0.5 if l[2] > 0 else Board.SIZE - 0.5
+		var to: float = Board.SIZE - from
+		if l[0] == 1:
+			return [ORIGIN + Vector2(from, l[1] + 0.5) * CELL, ORIGIN + Vector2(to, l[1] + 0.5) * CELL]
+		return [ORIGIN + Vector2(l[1] + 0.5, from) * CELL, ORIGIN + Vector2(l[1] + 0.5, to) * CELL]
+	for car in board.cars:
+		if car.kind == Board.ONCE:
+			var at := car_rect(car, car.pos).get_center()
+			return [at, at]
+	return [key_point(), key_point()]
+
+func draw_lesson() -> void:
+	var what := lesson()
+	if what == "" or drag >= 0 or not hint.is_empty():
+		return
+	var path := lesson_path(what)
+	var t := fmod(clock, 2.0) / 2.0
+	var at: Vector2 = path[0].lerp(path[1], smoothstep(0.2, 0.75, t))
+	if path[0] == path[1]:
+		draw_arc(at, 14.0 + 12.0 * t, 0, TAU, 32, Color(1, 1, 1, 1.0 - t), 3.0)
+		at.y += 8.0 * absf(sin(t * TAU))
+	else:
+		draw_line(path[0], at, Color(1, 1, 1, 0.55), 5.0)
+	draw_finger(at)
+	words(494, LESSONS[what][0], 12, GOLD)
+	words(514, LESSONS[what][1], 12, GOLD)
+
+# A pointing hand, drawn twice so the white has a dark edge.
+func draw_finger(tip: Vector2) -> void:
+	var knuckle := tip + Vector2(8, 18)
+	var palm := tip + Vector2(13, 29)
+	for layer in [[BG, 3.0], [Color.WHITE, 0.0]]:
+		var grow: float = layer[1]
+		draw_circle(tip, 6.0 + grow, layer[0])
+		draw_line(tip, knuckle, layer[0], 12.0 + grow * 2.0)
+		draw_circle(knuckle, 6.0 + grow, layer[0])
+		draw_circle(palm, 12.0 + grow, layer[0])
 
 # Two small arrows at the ends of a car: the only ways it can go.
 func draw_arrows(car: Dictionary) -> void:
@@ -1535,7 +2204,7 @@ func draw_menu() -> void:
 	button(Rect2(70, 270, 106, 46), "DAILY DONE" if daily_day == today() else "DAILY", "daily", Color("5b7f45"))
 	button(Rect2(184, 270, 106, 46), "PRACTICE", "pick", Color("5b7f45"))
 	button(Rect2(70, 326, 220, 46), "VALET RUSH", "valet", ORANGE)
-	button(Rect2(70, 382, 220, 34), "UPGRADES  $%d" % wallet, "shop", ORANGE.darkened(0.25))
+	button(Rect2(70, 382, 220, 34), "SHOP  $%d" % wallet, "shop", ORANGE.darkened(0.25))
 	button(Rect2(70, 426, 106, 40), "BUILD", "editor", Color("6b4d8a"))
 	button(Rect2(184, 426, 106, 40), "USE CODE", "code", Color("6b4d8a"))
 	button(Rect2(56, 476, 76, 34), "HELP", "howto")
@@ -1573,7 +2242,8 @@ func draw_garage() -> void:
 		words(rect.position.y + 36, CARS[i].name, 9, Color.WHITE if open else DIM, rect.position.x + 60, 88)
 		if not open:
 			words(rect.position.y + 58, "%d STARS" % UNLOCK[i], 8, DIM, rect.position.x + 60, 88)
-	button(Rect2(90, 560, 180, 44), "BACK", "menu")
+	button(Rect2(24, 560, 150, 44), "BACK", "menu")
+	button(Rect2(186, 560, 150, 44), "COLLECTION", "collection", Color("6b4d8a"))
 
 func draw_pick() -> void:
 	words(100, "PRACTICE", 22, GOLD)
@@ -1655,8 +2325,8 @@ func draw_levels() -> void:
 		var open := unlocked(first)
 		var backwards := n % 2 == 1
 		# Concrete deck, floor number and name.
-		draw_rect(Rect2(12, top, 336, 98), Color("2b303a"))
-		draw_rect(Rect2(12, top + 92, 336, 6), Color("5b6270"))
+		draw_rect(Rect2(12, top, 336, 98), FLOOR_LOOKS[n][0])
+		draw_rect(Rect2(12, top + 92, 336, 6), FLOOR_LOOKS[n][3])
 		words(top + 17, "F%d %s" % [n + 1, FLOOR_NAMES[n]], 9, GOLD if open else DIM, 20, 250, HORIZONTAL_ALIGNMENT_LEFT)
 		var earned := 0
 		for b in PER_FLOOR:
@@ -1671,6 +2341,8 @@ func draw_levels() -> void:
 			# Painted bay lines.
 			draw_line(Vector2(x, top + 24), Vector2(x, top + 90), Color(1, 1, 1, 0.25), 2.0)
 			words(rect.position.y + 16, str(b + 1), 11, Color.WHITE if can else Color("5c6370"), rect.position.x, rect.size.x)
+			if b == PER_FLOOR - 1 and i != next:
+				words(rect.position.y + 36, "BOSS", 10, GOLD if freed.has(n) else PURPLE, rect.position.x, rect.size.x)
 			if i == next:
 				draw_rect(rect, GOLD, false, 3.0)
 				var skin := car_choice if car_choice >= 0 else i % CARS.size()
@@ -1707,7 +2379,7 @@ func draw_levels() -> void:
 	button(Rect2(90, 560, 180, 44), "BACK", "menu")
 
 func draw_shop() -> void:
-	words(70, "VALET UPGRADES", 16, GOLD)
+	words(70, "VALET SHOP", 16, GOLD)
 	words(104, "TIP JAR $%d" % wallet, 14, GREEN)
 	words(128, "EARNED IN VALET RUSH", 9, DIM)
 	var maxed := perk_time >= TIME_COSTS.size()
@@ -1720,6 +2392,7 @@ func draw_shop() -> void:
 	draw_star(Vector2(180, 446), 16, true)
 	words(484, "VIP CUSTOMERS PAY x%d" % VIP_PAY, 10, PURPLE)
 	words(504, "BUT THEY WON'T WAIT AS LONG", 9, DIM)
+	button(Rect2(60, 518, 240, 34), "PAINT, HORNS, EXITS", "style", Color("6b4d8a"))
 	button(Rect2(90, 560, 180, 44), "BACK", "menu")
 
 func draw_editor() -> void:
@@ -1791,6 +2464,7 @@ func draw_code() -> void:
 	button(Rect2(90, 560, 180, 44), "BACK", "menu")
 
 func draw_play() -> void:
+	draw_backdrop()
 	if mode == "valet":
 		words(40, "TIPS $%d" % tips, 14, GOLD, 24, 220, HORIZONTAL_ALIGNMENT_LEFT)
 		words(40, "SERVED %d" % served, 10, DIM, 200, 136, HORIZONTAL_ALIGNMENT_RIGHT)
@@ -1816,6 +2490,8 @@ func draw_play() -> void:
 			title = TIERS[practice_tier] + " JAM"
 		words(50, title, 18, GOLD)
 		var sub: String = "%s NEEDS OUT" % CARS[board.cars[0].skin].name
+		if boss() >= 0:
+			sub = STORIES[boss()][1]
 		words(84, sub, 10, DIM)
 		var best := "   YOUR BEST %d" % best_moves[level] if mode == "classic" and best_moves[level] > 0 else ""
 		words(112, "MOVES %d%s" % [moves, best], 11)
@@ -1863,8 +2539,15 @@ func draw_play() -> void:
 		button(Rect2(186, 580, 150, 40), "SURE?" if sure == out else ("EDIT" if out == "editor" else out.to_upper()), out, RED.darkened(0.3) if sure == out else GREY)
 
 func draw_won() -> void:
+	draw_backdrop()
+	if boss() >= 0 and boss_bonus > 0:
+		words(212, "BOSS FREED!  +$%d" % boss_bonus, 12, GREEN)
 	words(130, "DAILY CLEARED!" if mode == "daily" else ("LEVEL CLEAR!" if mode == "classic" else "JAM CLEARED!"), 20, GOLD)
-	words(180, "%d MOVES (BEST POSSIBLE %d)" % [moves, par], 11)
+	words(156, "YOU", 10, DIM, 60, 120)
+	words(188, str(moves), 24, GREEN if moves <= par else Color.WHITE, 60, 120)
+	words(156, "BEST", 10, DIM, 180, 120)
+	words(188, str(par), 24, GOLD, 180, 120)
+	draw_line(Vector2(180, 146), Vector2(180, 190), GREY, 2.0)
 	for s in 3:
 		draw_star(Vector2(120 + s * 60, 250), 26, stars_shown > s)
 	if mode == "daily":
@@ -1874,18 +2557,20 @@ func draw_won() -> void:
 		var minutes: int = 24 * 60 - int(clock_now.hour) * 60 - int(clock_now.minute)
 		words(596, "NEXT JAM IN %dH %02dM" % [int(minutes / 60.0), minutes % 60], 9, DIM)
 	if moves > par:
-		words(292, "%d EXTRA MOVES" % (moves - par), 10, DIM)
-	if used_hint and moves <= par:
-		words(292, "SOLVE WITHOUT HINTS FOR 3", 9, DIM)
-	if mode == "classic":
-		button(Rect2(70, 330, 220, 48), "NEXT LEVEL" if level + 1 < book.size() and unlocked(level + 1) else "ALL LEVELS", "next", BLUE)
-	elif mode == "practice":
-		button(Rect2(70, 330, 220, 48), "ANOTHER JAM", "another", BLUE)
-	elif mode == "custom":
-		button(Rect2(70, 330, 220, 48), "COPIED!" if copied else "COPY CODE", "copy", BLUE)
+		words(298, "%d OVER THE BEST" % (moves - par), 10, DIM)
+	elif used_hint:
+		words(298, "SOLVE WITHOUT HINTS FOR 3", 9, DIM)
 	else:
-		words(315, "STREAK %d" % streak, 12, GREEN)
-		button(Rect2(70, 330, 220, 48), "COPIED!" if copied else "COPY RESULT", "share", BLUE)
+		words(298, "PERFECT! YOU MATCHED IT", 10, GREEN)
+	if mode == "classic":
+		button(Rect2(70, 312, 220, 42), "NEXT LEVEL" if level + 1 < book.size() and unlocked(level + 1) else "ALL LEVELS", "next", BLUE)
+	elif mode == "practice":
+		button(Rect2(70, 312, 220, 42), "ANOTHER JAM", "another", BLUE)
+	elif mode == "custom":
+		button(Rect2(70, 312, 220, 42), "COPIED!" if copied else "COPY CODE", "copy", BLUE)
+	else:
+		words(212, "STREAK %d" % streak, 12, GREEN)
+		button(Rect2(70, 312, 220, 42), "COPIED!" if copied else "COPY RESULT", "share", BLUE)
 	if new_car >= 0:
 		words(522, "NEW CAR: %s!" % CARS[new_car].name, 14, GREEN)
 		var drive := minf(1.0, won_time / 0.8)
@@ -1894,11 +2579,12 @@ func draw_won() -> void:
 		draw_car_art(new_car, Rect2(-size / 2, size))
 		draw_set_transform(Vector2.ZERO)
 		button(Rect2(110, 588, 140, 36), "USE IT" if car_choice != new_car else "PICKED!", "car:%d" % new_car, BLUE)
-	button(Rect2(70, 394, 220, 48), "REPLAY FOR 3 STARS" if won_stars < 3 else "REPLAY", "restart", ORANGE if won_stars < 3 else GREY)
+	button(Rect2(70, 362, 220, 42), "REPLAY FOR 3 STARS" if won_stars < 3 else "REPLAY", "restart", ORANGE if won_stars < 3 else GREY)
+	button(Rect2(70, 412, 220, 42), "WATCH BEST SOLUTION", "watch", Color("4a6b4d"))
 	if mode == "custom" and custom_from == "editor":
-		button(Rect2(70, 458, 220, 48), "BACK TO BUILDING", "editor")
+		button(Rect2(70, 462, 220, 42), "BACK TO BUILDING", "editor")
 	else:
-		button(Rect2(70, 458, 220, 48), "MENU", "menu")
+		button(Rect2(70, 462, 220, 42), "MENU", "menu")
 
 # A week of daily results as a little grid of stars, today on the right.
 func draw_star_grid(y: float) -> void:
@@ -1920,7 +2606,10 @@ func _draw() -> void:
 		"levels": draw_levels()
 		"play": draw_play()
 		"won": draw_won()
+		"replay": draw_replay()
 		"shop": draw_shop()
+		"style": draw_style()
+		"collection": draw_collection()
 		"editor": draw_editor()
 		"code": draw_code()
 		"pause":
@@ -1947,5 +2636,6 @@ func _draw() -> void:
 			button(Rect2(70, 404, 220, 48), "MENU", "menu")
 	if fade > 0.0:
 		draw_rect(Rect2(0, 0, 360, 640), Color(BG, fade))
+	draw_trail()
 	for s in sparks:
 		draw_rect(Rect2(s[0], Vector2(5, 5)), Color(s[2], minf(1.0, s[3])))
