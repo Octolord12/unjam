@@ -54,6 +54,11 @@ const MAX_FREE_HINTS := 9
 const VIP_CHANCE := 0.25
 const VIP_PAY := 3
 const PURPLE := Color("b77bff")
+const MAX_TOWS := 3
+const TOW_EVERY := 4        # customers served for each new tow truck
+const TOW_TIME := 0.8
+const RUSH_CYCLE := 8       # the last RUSH_LENGTH of every cycle are rush hour
+const RUSH_LENGTH := 3
 # Valet ranks by customers served over all shifts.
 const RANKS := [[0, "TRAINEE"], [10, "ATTENDANT"], [30, "VALET"], [75, "HEAD VALET"], [150, "PARKING LEGEND"]]
 const SOUNDS := {
@@ -180,6 +185,11 @@ var perk_time := 0          # extra seconds for every valet customer
 var free_hints := 0
 var vip := false            # the waiting customer pays extra
 var last_vip := false
+var tows := 0                # tow trucks ready to call
+var towing := false          # waiting for the player to pick a car
+var towed: Array = []        # [rect, seconds, skin, flat] of cars being hauled off
+var rush := false
+var honk_in := 0.0
 
 var custom_data := {}       # the built or shared puzzle being played
 var custom_from := "editor" # where leaving a custom jam goes
@@ -241,6 +251,7 @@ func _ready() -> void:
 	music.volume_db = -12.0
 	add_child(music)
 	setup_style()
+	horn_sounds["vip"] = horn_stream([[587, 0.09], [0, 0.05], [587, 0.16]])
 	apply_music()
 
 func _notification(what: int) -> void:
@@ -405,6 +416,7 @@ func start_puzzle(data: Dictionary, skin: int) -> void:
 	par = data.par
 	dress(skin)
 	reset_attempt()
+	banner_time = 0.0    # nothing left over from the last puzzle
 	screen = "play"
 
 func load_board(data: Dictionary) -> void:
@@ -424,6 +436,8 @@ func reset_attempt() -> void:
 	sparks.clear()
 	puffs.clear()
 	trail.clear()
+	towing = false
+	towed.clear()
 	locked_for = 0.0
 
 func puzzle_key() -> String:
@@ -485,6 +499,8 @@ func start_valet() -> void:
 	intro = lifetime == 0
 	vip = false
 	last_vip = false
+	tows = 1
+	rush = false
 	next_jam()
 	screen = "play"
 
@@ -518,9 +534,18 @@ func next_jam() -> void:
 	time_total += perk_time
 	time_left = time_total
 	arrive_in = 5.0      # the first newcomer comes early enough to be seen
+	honk_in = 2.0
+	var was_rush := rush
+	rush = served % RUSH_CYCLE >= RUSH_CYCLE - RUSH_LENGTH
+	if rush:
+		arrive_in = 2.5
+		if not was_rush:
+			show_banner("RUSH HOUR! TIPS x2")
+			play("arrive")
 
 func arrival_gap() -> float:
-	return maxf(4.0, 9.0 - served * 0.4)
+	var gap := maxf(4.0, 9.0 - served * 0.4)
+	return gap * 0.5 if rush else gap
 
 # Give the customer the chosen car and everyone else a different one.
 func dress(skin: int) -> void:
@@ -552,7 +577,7 @@ func finish_drive_out() -> void:
 		# Quick work builds a tip multiplier.
 		var quick := time_left > time_total * 0.5
 		combo = mini(combo + 1, 3) if quick else 1
-		var earned := (par * 5 + int(time_left)) * combo * (VIP_PAY if vip else 1)
+		var earned := (par * 5 + int(time_left)) * combo * (VIP_PAY if vip else 1) * (2 if rush else 1)
 		served += 1
 		tips += earned
 		wallet += earned
@@ -564,6 +589,9 @@ func finish_drive_out() -> void:
 		players.served.pitch_scale = 1.0 + 0.15 * (combo - 1)
 		show_banner(("VIP " if vip else "") + "+$%d" % earned + ("  QUICK x%d" % combo if combo > 1 else ""))
 		play("served")
+		if served % TOW_EVERY == 0 and tows < MAX_TOWS:
+			tows += 1
+			floats.append([Vector2(150, 480), "+1 TOW", 1.2])
 		next_jam()
 		ready_time = 0.8
 		return
@@ -657,6 +685,9 @@ func _process(delta: float) -> void:
 		p[1] -= delta
 	puffs = puffs.filter(func(p): return p[1] > 0.0)
 	step_trail(delta)
+	for t in towed:
+		t[1] += delta
+	towed = towed.filter(func(t): return t[1] < TOW_TIME)
 	sure_time = maxf(0.0, sure_time - delta)
 	if sure_time == 0.0:
 		sure = ""
@@ -746,7 +777,76 @@ func update_play(delta: float) -> void:
 	if second <= 5 and second != last_tick:
 		last_tick = second
 		play("tick")
+	if vip:
+		update_honk(delta)
 	update_arrivals(delta)
+
+# A waiting VIP leans on the horn, faster as their patience runs out.
+func update_honk(delta: float) -> void:
+	honk_in -= delta
+	if honk_in > 0.0:
+		return
+	honk_in = 1.5 + 3.0 * clampf(time_left / time_total, 0.0, 1.0)
+	var rect := car_rect(board.cars[0], board.cars[0].show)
+	floats.append([rect.get_center() + Vector2(-30, -30), "HONK!", 0.8])
+	shake = maxf(shake, 0.05)
+	honk("vip")
+
+# Press TOW, then tap the car to haul away.
+func toggle_tow() -> void:
+	if mode != "valet" or exit_time >= 0.0 or ready_time > 0.0:
+		return
+	if towing:
+		towing = false
+		return
+	if tows <= 0:
+		show_banner("NO TOW TRUCKS LEFT")
+		return
+	towing = true
+
+func tow(index: int) -> void:
+	if index == 0:
+		show_banner("NOT THE CUSTOMER!")
+		return
+	var car: Dictionary = board.cars[index]
+	towed.append([car_rect(car, car.show), 0.0, car.skin, car.flat])
+	board.cars.remove_at(index)
+	board.active = -1
+	tows -= 1
+	towing = false
+	# Vehicle numbers have shifted, so forget anything that used them.
+	history.clear()
+	selected = 0
+	wiggle = -1
+	drag = -1
+	hint = []
+	hinter = null
+	search = null
+	arrive_in = maxf(arrive_in, 2.5)
+	play("leave")
+
+# A car that was towed, sliding off to the left behind the truck.
+func draw_towed() -> void:
+	for t in towed:
+		var done: float = t[1] / TOW_TIME
+		var rect: Rect2 = t[0]
+		var away := Vector2(-420.0 * done * done, 0)
+		var size: Vector2 = rect.size
+		var box := Rect2(-size.x / 2, -size.y / 2, size.x, size.y)
+		if t[3]:
+			box = Rect2(-size.y / 2, -size.x / 2, size.y, size.x)
+		draw_set_transform(rect.get_center() + away, PI / 2 if t[3] else 0.0)
+		draw_car_art(t[2], box)
+		draw_set_transform(Vector2.ZERO)
+		var at := Vector2(rect.position.x - 52, rect.get_center().y - 16) + away
+		draw_line(at + Vector2(34, 16), Vector2(rect.position.x + 6, rect.get_center().y) + away, DIM, 3.0)
+		draw_rect(Rect2(at, Vector2(20, 30)), ORANGE.lightened(0.2))
+		draw_rect(Rect2(at + Vector2(20, 8), Vector2(20, 22)), ORANGE)
+		draw_rect(Rect2(at + Vector2(3, 4), Vector2(9, 9)), Color("8fb4ff"))
+		var lamp := GOLD if int(clock * 10.0) % 2 == 0 else RED
+		draw_rect(Rect2(at + Vector2(5, -5), Vector2(10, 5)), lamp)
+		for x in [8.0, 32.0]:
+			draw_circle(at + Vector2(x, 31), 5.0, Color("15161c"))
 
 # A new car only parks if the jam can still be solved with it there.
 func update_arrivals(delta: float) -> void:
@@ -754,7 +854,7 @@ func update_arrivals(delta: float) -> void:
 		return
 	if search == null:
 		arrive_in -= delta
-		if arrive_in > 0.0 or arrivals >= 3 or drag >= 0:
+		if arrive_in > 0.0 or arrivals >= (5 if rush else 3) or drag >= 0:
 			return
 		var spots: Array = board.free_spots()
 		if spots.is_empty() or board.cars.size() >= Board.MAX_VEHICLES:
@@ -1168,6 +1268,8 @@ func do_action(action: String) -> void:
 			resuming = true
 		"undo":
 			undo()
+		"tow":
+			toggle_tow()
 		"hint":
 			ask_hint()
 		"restart":
@@ -1636,6 +1738,8 @@ func key(code: int) -> void:
 				restart()
 		KEY_H:
 			ask_hint()
+		KEY_T:
+			toggle_tow()
 		KEY_TAB:
 			selected = (selected + 1) % board.cars.size()
 			nudge(selected)
@@ -1685,6 +1789,9 @@ func press(point: Vector2) -> void:
 	for i in board.cars.size():
 		var car: Dictionary = board.cars[i]
 		if car_rect(car, car.show).has_point(point):
+			if towing:
+				tow(i)
+				return
 			drag = i
 			selected = i
 			bumped = false
@@ -1901,6 +2008,11 @@ func draw_lot() -> void:
 			draw_star(crown.get_center(), 13, true)
 		if i == wiggle and wiggle_time > 0.0:
 			draw_arrows(car)
+	if towing:
+		for i in range(1, board.cars.size()):
+			var pick := car_rect(board.cars[i], board.cars[i].show)
+			draw_rect(pick.grow(1), Color(GOLD, 0.5 + 0.5 * absf(sin(clock * 6.0))), false, 2.0)
+	draw_towed()
 	draw_floor_fx()
 	if not hint.is_empty():
 		draw_hint()
@@ -2509,21 +2621,28 @@ func draw_play() -> void:
 		draw_rect(Rect2(ORIGIN, Vector2(SIDE, SIDE)), Color(RED, flash * 0.6))
 	var hint_label := "..." if hinter != null else "HINT"
 	if hinter == null and mode == "valet":
-		hint_label = "FREE HINT x%d" % free_hints if free_hints > 0 else "HINT -%dS" % int(HINT_PENALTY)
+		hint_label = "HINT x%d" % free_hints if free_hints > 0 else "HINT -%dS" % int(HINT_PENALTY)
 	elif hinter == null and mode != "practice" and not used_hint and moves <= par:
 		hint_label = "HINT (-1 STAR)"
 	if mode == "valet":
-		button(Rect2(24, 540, 150, 44), hint_label, "hint", Color("4a6b4d"))
-		button(Rect2(186, 540, 150, 44), "PAUSE", "pause")
+		button(Rect2(24, 540, 100, 44), hint_label, "hint", Color("4a6b4d"))
+		var tow_label := "CANCEL" if towing else "TOW x%d" % tows
+		button(Rect2(130, 540, 100, 44), tow_label, "tow", ORANGE, towing or tows > 0)
+		button(Rect2(236, 540, 100, 44), "PAUSE", "pause")
+		if rush:
+			var pulse := 0.6 + 0.4 * absf(sin(clock * 5.0))
+			words(92, "RUSH HOUR  TIPS x2", 10, Color(RED.lightened(0.2), pulse))
+		if towing:
+			words(492, "TAP A CAR TO TOW IT", 11, GOLD)
 		if ready_time > 0.0 and not resuming:
 			words(492, "GET READY", 14, GOLD)
 		if banner_time > 0.0:
 			words(522, banner, 12, Color(1, 1, 1, minf(1.0, banner_time)))
 		if intro:
-			draw_rect(Rect2(20, 170, 320, 270), Color(0, 0, 0, 0.92))
-			var rules := ["VALET RUSH", "", "DRIVE THE GOLD-BOXED", "CAR OUT BEFORE THE", "TIME RUNS OUT.", "", "MORE CARS WILL PARK.", "MISS 3 AND YOUR", "SHIFT ENDS.", "", "TAP TO START"]
+			draw_rect(Rect2(20, 170, 320, 290), Color(0, 0, 0, 0.92))
+			var rules := ["VALET RUSH", "", "DRIVE THE GOLD-BOXED", "CAR OUT BEFORE THE", "TIME RUNS OUT.", "", "MORE CARS WILL PARK.", "TOW ONE IF STUCK.", "MISS 3 AND YOUR", "SHIFT ENDS.", "", "TAP TO START"]
 			for i in rules.size():
-				words(200 + i * 22, rules[i], 14 if i == 0 else 11, GOLD if i in [0, 10] else Color.WHITE)
+				words(200 + i * 22, rules[i], 14 if i == 0 else 11, GOLD if i in [0, 11] else Color.WHITE)
 		for f in floats:
 			words(f[0].y, f[1], 14, Color(GOLD, minf(1.0, f[2] * 2.0)), f[0].x - 40, 140)
 	else:
