@@ -59,6 +59,7 @@ const TOW_EVERY := 4        # customers served for each new tow truck
 const TOW_TIME := 0.8
 const RUSH_CYCLE := 8       # the last RUSH_LENGTH of every cycle are rush hour
 const RUSH_LENGTH := 3
+const SITE := "https://unjam-delta.vercel.app/"  # where shared puzzle links point
 # Screens with a side-by-side layout for wide windows:
 # [the area to fit in the window, then how far each block moves]
 const WIDE := {
@@ -267,6 +268,7 @@ func _ready() -> void:
 	fit_window()
 	horn_sounds["vip"] = horn_stream([[587, 0.09], [0, 0.05], [587, 0.16]])
 	apply_music()
+	open_from_link()
 
 func _notification(what: int) -> void:
 	if what == NOTIFICATION_WM_GO_BACK_REQUEST:
@@ -1061,7 +1063,7 @@ func share_text() -> String:
 		grid += "\n"
 		for earned in week:
 			grid += "⭐" if earned >= row else "⬛"
-	return "UNJAM daily %s\n%s %d moves (par %d), %s\n🔥 streak %d%s" % [date, "⭐".repeat(won_stars), moves, par, help, current_streak(), grid]
+	return "UNJAM daily %s\n%s %d moves (par %d), %s\n🔥 streak %d%s\n%s" % [date, "⭐".repeat(won_stars), moves, par, help, current_streak(), grid, SITE]
 
 # --- Level editor and share codes --------------------------------------------
 
@@ -1191,12 +1193,32 @@ func open_code(code: String) -> void:
 	code_note = ""
 	code_box.text = ""
 	if code != "":
-		DisplayServer.clipboard_set(code)
-		code_note = "COPIED TO CLIPBOARD"
+		DisplayServer.clipboard_set(puzzle_link(code))
+		code_note = "COPIED LINK TO CLIPBOARD"
 	screen = "code"
 
+# A web address that opens the game straight into a puzzle.
+func puzzle_link(code: String) -> String:
+	return SITE + "?code=" + code
+
+# The code inside whatever was typed: a bare code or a whole link.
+func code_from(text: String) -> String:
+	if "code=" in text:
+		text = text.get_slice("code=", 1).get_slice("&", 0).get_slice("#", 0)
+	return text.strip_edges()
+
+# In a browser, ?code= in the address loads that puzzle right away.
+func open_from_link() -> void:
+	if not OS.has_feature("web"):
+		return
+	var code := str(JavaScriptBridge.eval("new URLSearchParams(window.location.search).get('code') || ''", true))
+	if code != "":
+		open_code("")
+		code_box.text = code
+		load_code()
+
 func load_code() -> void:
-	var puzzle: Dictionary = Codes.decode(code_box.text)
+	var puzzle: Dictionary = Codes.decode(code_from(code_box.text))
 	if puzzle.is_empty():
 		code_note = "THAT CODE ISN'T RIGHT"
 		play("thud")
@@ -1322,8 +1344,8 @@ func do_action(action: String) -> void:
 			code_box.text = DisplayServer.clipboard_get().strip_edges()
 			load_code()
 		"copy":
-			DisplayServer.clipboard_set(share_code if screen == "code" else Codes.encode(custom_data))
-			code_note = "COPIED TO CLIPBOARD"
+			DisplayServer.clipboard_set(puzzle_link(share_code if screen == "code" else Codes.encode(custom_data)))
+			code_note = "COPIED LINK TO CLIPBOARD"
 			copied = true
 		"buy:time", "buy:hint":
 			buy(action.get_slice(":", 1))
@@ -2603,15 +2625,15 @@ func draw_editor() -> void:
 func draw_code() -> void:
 	words(60, "SHARE CODES", 18, GOLD)
 	if share_code != "":
-		words(104, "SEND THIS TO A FRIEND", 9, DIM)
+		words(104, "SEND THE LINK OR THIS CODE", 9, DIM)
 		# Long codes wrap onto more lines, two groups to a line.
 		var groups := share_code.split("-")
 		var y := 128
 		for i in range(0, groups.size(), 3):
 			words(y, "-".join(groups.slice(i, i + 3)), 12, Color.WHITE)
 			y += 20
-		button(Rect2(110, 240, 140, 36), "COPY AGAIN", "copy", ORANGE)
-	words(314, "GOT A CODE? ENTER IT HERE", 9, DIM)
+		button(Rect2(110, 240, 140, 36), "COPY LINK", "copy", ORANGE)
+	words(314, "GOT A CODE OR LINK? ENTER IT", 9, DIM)
 	button(Rect2(70, 380, 106, 44), "PASTE", "paste", BLUE)
 	button(Rect2(184, 380, 106, 44), "PLAY IT", "load", Color("5b7f45"))
 	words(456, code_note, 9, GREEN if code_note.begins_with("COPIED") else GOLD)
@@ -2729,7 +2751,7 @@ func draw_won() -> void:
 	elif mode == "practice":
 		button(moved(70, 312, 220, 42, shift_b), "ANOTHER JAM", "another", BLUE)
 	elif mode == "custom":
-		button(moved(70, 312, 220, 42, shift_b), "COPIED!" if copied else "COPY CODE", "copy", BLUE)
+		button(moved(70, 312, 220, 42, shift_b), "COPIED!" if copied else "COPY LINK", "copy", BLUE)
 	else:
 		words(212, "STREAK %d" % streak, 12, GREEN)
 		button(moved(70, 312, 220, 42, shift_b), "COPIED!" if copied else "COPY RESULT", "share", BLUE)
