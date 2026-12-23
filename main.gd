@@ -59,6 +59,14 @@ const TOW_EVERY := 4        # customers served for each new tow truck
 const TOW_TIME := 0.8
 const RUSH_CYCLE := 8       # the last RUSH_LENGTH of every cycle are rush hour
 const RUSH_LENGTH := 3
+# Screens with a side-by-side layout for wide windows:
+# [the area to fit in the window, then how far each block moves]
+const WIDE := {
+	"menu": [Rect2(0, 200, 720, 360), Vector2(0, 170), Vector2(360, 0), Vector2(0, -150)],
+	"play": [Rect2(0, 136, 720, 352), Vector2(366, 130), Vector2(366, -160), Vector2.ZERO],
+	"replay": [Rect2(0, 136, 720, 352), Vector2(366, 130), Vector2(366, -160), Vector2.ZERO],
+	"won": [Rect2(0, 100, 720, 360), Vector2.ZERO, Vector2(360, -130), Vector2(0, -190)],
+}
 # Valet ranks by customers served over all shifts.
 const RANKS := [[0, "TRAINEE"], [10, "ATTENDANT"], [30, "VALET"], [75, "HEAD VALET"], [150, "PARKING LEGEND"]]
 const SOUNDS := {
@@ -190,6 +198,10 @@ var towing := false          # waiting for the player to pick a car
 var towed: Array = []        # [rect, seconds, skin, flat] of cars being hauled off
 var rush := false
 var honk_in := 0.0
+var shift_a := Vector2.ZERO  # how far each block of a screen moves on a wide window
+var shift_b := Vector2.ZERO
+var shift_c := Vector2.ZERO
+var wide := false
 
 var custom_data := {}       # the built or shared puzzle being played
 var custom_from := "editor" # where leaving a custom jam goes
@@ -251,6 +263,8 @@ func _ready() -> void:
 	music.volume_db = -12.0
 	add_child(music)
 	setup_style()
+	get_window().content_scale_aspect = Window.CONTENT_SCALE_ASPECT_EXPAND
+	fit_window()
 	horn_sounds["vip"] = horn_stream([[587, 0.09], [0, 0.05], [587, 0.16]])
 	apply_music()
 
@@ -667,6 +681,7 @@ func burst(from: Vector2, count: int) -> void:
 		sparks.append([from, push + Vector2(0, -120), colour, rng.randf_range(0.8, 1.8)])
 
 func _process(delta: float) -> void:
+	fit_window()
 	clock += delta
 	if screen != last_screen:
 		last_screen = screen
@@ -1405,20 +1420,20 @@ func update_replay(delta: float) -> void:
 
 func draw_replay() -> void:
 	draw_backdrop()
-	words(50, "BEST SOLUTION", 18, GOLD)
-	words(84, level_name(level) if mode == "classic" else "WATCH CLOSELY", 10, DIM)
+	words(50 + shift_a.y, "BEST SOLUTION", 18, GOLD, shift_a.x)
+	words(84 + shift_a.y, level_name(level) if mode == "classic" else "WATCH CLOSELY", 10, DIM, shift_a.x)
 	var shown := mini(best_at + (1 if best_via else 0), best_path.size())
-	words(116, "MOVE %d OF %d" % [shown, par], 12)
+	words(116 + shift_a.y, "MOVE %d OF %d" % [shown, par], 12, Color.WHITE, shift_a.x)
 	draw_lot()
 	if best_search != null:
-		words(496, "THINKING...", 11, DIM)
+		words(496 + shift_b.y, "THINKING...", 11, DIM, shift_b.x)
 	elif best_path.is_empty():
-		words(496, "COULD NOT WORK IT OUT", 11, DIM)
+		words(496 + shift_b.y, "COULD NOT WORK IT OUT", 11, DIM, shift_b.x)
 	elif exit_time >= EXIT_TIME:
-		words(496, "OUT IN %d MOVES!" % par, 14, GREEN)
-	words(514, "YOU TOOK %d" % moves, 10, DIM)
-	button(Rect2(24, 530, 150, 40), "AGAIN", "watch")
-	button(Rect2(186, 530, 150, 40), "BACK", "back", BLUE)
+		words(496 + shift_b.y, "OUT IN %d MOVES!" % par, 14, GREEN, shift_b.x)
+	words(514 + shift_b.y, "YOU TOOK %d" % moves, 10, DIM, shift_b.x)
+	button(moved(24, 530, 150, 40, shift_b), "AGAIN", "watch")
+	button(moved(186, 530, 150, 40, shift_b), "BACK", "back", BLUE)
 
 # --- Style shop --------------------------------------------------------------
 
@@ -1689,13 +1704,38 @@ func draw_collection() -> void:
 func _unhandled_input(event: InputEvent) -> void:
 	if event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_LEFT:
 		if event.pressed:
-			press(event.position)
+			press(make_input_local(event).position)
 		else:
 			release()
 	elif event is InputEventMouseMotion and drag >= 0:
-		drag_to(event.position)
+		drag_to(make_input_local(event).position)
 	elif event is InputEventKey and event.pressed and not event.echo:
 		key(event.keycode)
+
+# Scales and centres the game in whatever window or screen it is on.
+func fit_window() -> void:
+	var view := get_viewport_rect().size
+	wide = view.x >= view.y * 1.2 and WIDE.has(screen)
+	var area := Rect2(0, 0, 360, 640)
+	shift_a = Vector2.ZERO
+	shift_b = Vector2.ZERO
+	shift_c = Vector2.ZERO
+	if wide:
+		area = WIDE[screen][0]
+		shift_a = WIDE[screen][1]
+		shift_b = WIDE[screen][2]
+		shift_c = WIDE[screen][3]
+	var zoom := minf(view.x / area.size.x, view.y / area.size.y)
+	scale = Vector2(zoom, zoom)
+	position = (view - area.size * zoom) / 2.0 - area.position * zoom
+
+# The whole window, in the game's own units.
+func screen_rect() -> Rect2:
+	return Rect2(-position / scale.x, get_viewport_rect().size / scale.x)
+
+# A button moved along with its block.
+func moved(x: float, y: float, w: float, h: float, by: Vector2) -> Rect2:
+	return Rect2(Vector2(x, y) + by, Vector2(w, h))
 
 # Where the back button on a puzzle leads.
 func leave_action() -> String:
@@ -2054,7 +2094,10 @@ func draw_backdrop() -> void:
 		return
 	var l := look()
 	var accent: Color = l[4]
-	draw_polygon(PackedVector2Array([Vector2.ZERO, Vector2(360, 0), Vector2(360, 640), Vector2(0, 640)]), PackedColorArray([l[0], l[0], l[1], l[1]]))
+	var all := screen_rect()
+	draw_polygon(PackedVector2Array([all.position, Vector2(all.end.x, all.position.y), all.end, Vector2(all.position.x, all.end.y)]), PackedColorArray([l[0], l[0], l[1], l[1]]))
+	if wide:
+		return    # the edge scenery is drawn for the tall layout
 	match l[5]:
 		"road":
 			for i in 10:
@@ -2252,8 +2295,8 @@ func draw_lesson() -> void:
 	else:
 		draw_line(path[0], at, Color(1, 1, 1, 0.55), 5.0)
 	draw_finger(at)
-	words(494, LESSONS[what][0], 12, GOLD)
-	words(514, LESSONS[what][1], 12, GOLD)
+	words(494 + shift_b.y, LESSONS[what][0], 12, GOLD, shift_b.x)
+	words(514 + shift_b.y, LESSONS[what][1], 12, GOLD, shift_b.x)
 
 # A pointing hand, drawn twice so the white has a dark edge.
 func draw_finger(tip: Vector2) -> void:
@@ -2299,35 +2342,35 @@ func draw_hint() -> void:
 	draw_colored_polygon(PackedVector2Array([b + way * 12, b + way.orthogonal() * 9, b - way.orthogonal() * 9]), Color(GREEN, blink))
 
 func draw_menu() -> void:
-	words(100, "UNJAM", 40, Color(0, 0, 0, 0.5), 4)
-	words(96, "UNJAM", 40, GOLD)
-	words(128, "VALET PARKING PUZZLE", 10, DIM)
+	words(100 + shift_a.y, "UNJAM", 40, Color(0, 0, 0, 0.5), 4 + shift_a.x)
+	words(96 + shift_a.y, "UNJAM", 40, GOLD, shift_a.x)
+	words(128 + shift_a.y, "VALET PARKING PUZZLE", 10, DIM, shift_a.x)
 	# A little parade of the eight cars.
 	for i in CARS.size():
 		var region: Rect2 = CARS[i].rect
 		var x := fposmod(i * 52.0 + clock * 30.0, 416.0) - 40.0
-		draw_set_transform(Vector2(x, 175), PI / 2)
+		draw_set_transform(Vector2(x, 175) + shift_a, PI / 2)
 		draw_car_art(i, Rect2(-region.size * 2, region.size * 4))
 		draw_set_transform(Vector2.ZERO)
 	if stars[0] == 0:
-		button(Rect2(70, 214, 220, 46), "PLAY", "level:0", BLUE)
+		button(moved(70, 214, 220, 46, shift_b), "PLAY", "level:0", BLUE)
 	else:
-		button(Rect2(70, 214, 220, 46), "LEVELS  %d/%d" % [total_stars(), stars.size() * 3], "levels", BLUE)
-	button(Rect2(70, 270, 106, 46), "DAILY DONE" if daily_day == today() else "DAILY", "daily", Color("5b7f45"))
-	button(Rect2(184, 270, 106, 46), "PRACTICE", "pick", Color("5b7f45"))
-	button(Rect2(70, 326, 220, 46), "VALET RUSH", "valet", ORANGE)
-	button(Rect2(70, 382, 220, 34), "SHOP  $%d" % wallet, "shop", ORANGE.darkened(0.25))
-	button(Rect2(70, 426, 106, 40), "BUILD", "editor", Color("6b4d8a"))
-	button(Rect2(184, 426, 106, 40), "USE CODE", "code", Color("6b4d8a"))
-	button(Rect2(56, 476, 76, 34), "HELP", "howto")
-	button(Rect2(140, 476, 80, 34), "GARAGE", "garage")
-	button(Rect2(228, 476, 76, 34), "STATS", "stats")
-	button(Rect2(70, 518, 106, 32), "SFX ON" if sfx_on else "SFX OFF", "sfx")
-	button(Rect2(184, 518, 106, 32), "MUSIC ON" if music_on else "MUSIC OFF", "music")
-	words(570, "DAILY STREAK %d" % current_streak(), 10, GOLD if current_streak() > 0 else DIM)
-	draw_week(578)
-	words(612, "%s  %d SERVED" % [RANKS[rank()][1], lifetime], 9, GOLD)
-	words(630, "BEST SHIFT $%d" % best_tips, 9, DIM)
+		button(moved(70, 214, 220, 46, shift_b), "LEVELS  %d/%d" % [total_stars(), stars.size() * 3], "levels", BLUE)
+	button(moved(70, 270, 106, 46, shift_b), "DAILY DONE" if daily_day == today() else "DAILY", "daily", Color("5b7f45"))
+	button(moved(184, 270, 106, 46, shift_b), "PRACTICE", "pick", Color("5b7f45"))
+	button(moved(70, 326, 220, 46, shift_b), "VALET RUSH", "valet", ORANGE)
+	button(moved(70, 382, 220, 34, shift_b), "SHOP  $%d" % wallet, "shop", ORANGE.darkened(0.25))
+	button(moved(70, 426, 106, 40, shift_b), "BUILD", "editor", Color("6b4d8a"))
+	button(moved(184, 426, 106, 40, shift_b), "USE CODE", "code", Color("6b4d8a"))
+	button(moved(56, 476, 76, 34, shift_b), "HELP", "howto")
+	button(moved(140, 476, 80, 34, shift_b), "GARAGE", "garage")
+	button(moved(228, 476, 76, 34, shift_b), "STATS", "stats")
+	button(moved(70, 518, 106, 32, shift_b), "SFX ON" if sfx_on else "SFX OFF", "sfx")
+	button(moved(184, 518, 106, 32, shift_b), "MUSIC ON" if music_on else "MUSIC OFF", "music")
+	words(570 + shift_c.y, "DAILY STREAK %d" % current_streak(), 10, GOLD if current_streak() > 0 else DIM, shift_c.x)
+	draw_week(578 + shift_c.y)
+	words(612 + shift_c.y, "%s  %d SERVED" % [RANKS[rank()][1], lifetime], 9, GOLD, shift_c.x)
+	words(630 + shift_c.y, "BEST SHIFT $%d" % best_tips, 9, DIM, shift_c.x)
 
 # The last seven daily jams, today on the right.
 func draw_week(y: float) -> void:
@@ -2578,20 +2621,20 @@ func draw_code() -> void:
 func draw_play() -> void:
 	draw_backdrop()
 	if mode == "valet":
-		words(40, "TIPS $%d" % tips, 14, GOLD, 24, 220, HORIZONTAL_ALIGNMENT_LEFT)
-		words(40, "SERVED %d" % served, 10, DIM, 200, 136, HORIZONTAL_ALIGNMENT_RIGHT)
-		words(74, "MISSES", 10, DIM, 100, 80, HORIZONTAL_ALIGNMENT_LEFT)
+		words(40 + shift_a.y, "TIPS $%d" % tips, 14, GOLD, 24 + shift_a.x, 220, HORIZONTAL_ALIGNMENT_LEFT)
+		words(40 + shift_a.y, "SERVED %d" % served, 10, DIM, 200 + shift_a.x, 136, HORIZONTAL_ALIGNMENT_RIGHT)
+		words(74 + shift_a.y, "MISSES", 10, DIM, 100 + shift_a.x, 80, HORIZONTAL_ALIGNMENT_LEFT)
 		for i in MAX_STRIKES:
-			draw_circle(Vector2(34 + i * 24, 70), 8, RED if i < strikes else GREY)
+			draw_circle(Vector2(34 + i * 24, 70) + shift_a, 8, RED if i < strikes else GREY)
 		if combo > 1:
-			words(75, "x%d" % combo, 14, GREEN, 200, 136, HORIZONTAL_ALIGNMENT_RIGHT)
-		words(108, "%s%s IS WAITING  %d" % ["VIP " if vip else "", CARS[board.cars[0].skin].name, int(ceil(time_left))], 10, PURPLE if vip else Color.WHITE)
+			words(75 + shift_a.y, "x%d" % combo, 14, GREEN, 200 + shift_a.x, 136, HORIZONTAL_ALIGNMENT_RIGHT)
+		words(108 + shift_a.y, "%s%s IS WAITING  %d" % ["VIP " if vip else "", CARS[board.cars[0].skin].name, int(ceil(time_left))], 10, PURPLE if vip else Color.WHITE, shift_a.x)
 		var frac := clampf(time_left / time_total, 0.0, 1.0)
-		draw_rect(Rect2(24, 120, SIDE, 10), GREY)
+		draw_rect(Rect2(Vector2(24, 120) + shift_a, Vector2(SIDE, 10)), GREY)
 		var bar := GREEN if frac > 0.5 else (GOLD if frac > 0.25 else RED)
 		if time_left <= 5.0:
 			bar = bar.lightened(0.4 * absf(sin(clock * 9.0)))
-		draw_rect(Rect2(24, 120, SIDE * frac, 10), bar)
+		draw_rect(Rect2(Vector2(24, 120) + shift_a, Vector2(SIDE * frac, 10)), bar)
 	else:
 		var title := "CUSTOM JAM"
 		if mode == "classic":
@@ -2600,17 +2643,17 @@ func draw_play() -> void:
 			title = DAYS[weekday(level)] + " JAM"
 		elif mode == "practice":
 			title = TIERS[practice_tier] + " JAM"
-		words(50, title, 18, GOLD)
+		words(50 + shift_a.y, title, 18, GOLD, shift_a.x)
 		var sub: String = "%s NEEDS OUT" % CARS[board.cars[0].skin].name
 		if boss() >= 0:
 			sub = STORIES[boss()][1]
-		words(84, sub, 10, DIM)
+		words(84 + shift_a.y, sub, 10, DIM, shift_a.x)
 		var best := "   YOUR BEST %d" % best_moves[level] if mode == "classic" and best_moves[level] > 0 else ""
-		words(112, "MOVES %d%s" % [moves, best], 11)
+		words(112 + shift_a.y, "MOVES %d%s" % [moves, best], 11, Color.WHITE, shift_a.x)
 		var left := 3 if moves <= par else (2 if moves <= par + 3 else 1)
 		for i in 3:
-			draw_star(Vector2(88 + i * 18, 128), 7, i < left)
-		words(133, "3 STARS: %d" % par, 10, DIM, 150, 180, HORIZONTAL_ALIGNMENT_LEFT)
+			draw_star(Vector2(88 + i * 18, 128) + shift_a, 7, i < left)
+		words(133 + shift_a.y, "3 STARS: %d" % par, 10, DIM, 150 + shift_a.x, 180, HORIZONTAL_ALIGNMENT_LEFT)
 	if resuming:
 		words(300, "GET READY", 20, GOLD)
 	else:
@@ -2625,19 +2668,19 @@ func draw_play() -> void:
 	elif hinter == null and mode != "practice" and not used_hint and moves <= par:
 		hint_label = "HINT (-1 STAR)"
 	if mode == "valet":
-		button(Rect2(24, 540, 100, 44), hint_label, "hint", Color("4a6b4d"))
+		button(moved(24, 540, 100, 44, shift_b), hint_label, "hint", Color("4a6b4d"))
 		var tow_label := "CANCEL" if towing else "TOW x%d" % tows
-		button(Rect2(130, 540, 100, 44), tow_label, "tow", ORANGE, towing or tows > 0)
-		button(Rect2(236, 540, 100, 44), "PAUSE", "pause")
+		button(moved(130, 540, 100, 44, shift_b), tow_label, "tow", ORANGE, towing or tows > 0)
+		button(moved(236, 540, 100, 44, shift_b), "PAUSE", "pause")
 		if rush:
 			var pulse := 0.6 + 0.4 * absf(sin(clock * 5.0))
-			words(92, "RUSH HOUR  TIPS x2", 10, Color(RED.lightened(0.2), pulse))
+			words(92 + shift_a.y, "RUSH HOUR  TIPS x2", 10, Color(RED.lightened(0.2), pulse), shift_a.x)
 		if towing:
-			words(492, "TAP A CAR TO TOW IT", 11, GOLD)
+			words(492 + shift_b.y, "TAP A CAR TO TOW IT", 11, GOLD, shift_b.x)
 		if ready_time > 0.0 and not resuming:
-			words(492, "GET READY", 14, GOLD)
+			words(492 + shift_b.y, "GET READY", 14, GOLD, shift_b.x)
 		if banner_time > 0.0:
-			words(522, banner, 12, Color(1, 1, 1, minf(1.0, banner_time)))
+			words(522 + shift_b.y, banner, 12, Color(1, 1, 1, minf(1.0, banner_time)), shift_b.x)
 		if intro:
 			draw_rect(Rect2(20, 170, 320, 290), Color(0, 0, 0, 0.92))
 			var rules := ["VALET RUSH", "", "DRIVE THE GOLD-BOXED", "CAR OUT BEFORE THE", "TIME RUNS OUT.", "", "MORE CARS WILL PARK.", "TOW ONE IF STUCK.", "MISS 3 AND YOUR", "SHIFT ENDS.", "", "TAP TO START"]
@@ -2647,15 +2690,15 @@ func draw_play() -> void:
 			words(f[0].y, f[1], 14, Color(GOLD, minf(1.0, f[2] * 2.0)), f[0].x - 40, 140)
 	else:
 		if mode == "classic" and level < 2 and stars[level] == 0:
-			words(494, "CLEAR THE WAY, THEN" if level == 0 else "CARS ONLY MOVE THE", 12)
-			words(514, "DRIVE THE BOXED CAR OUT" if level == 0 else "WAY THEY ARE POINTING", 12)
-		button(Rect2(24, 530, 150, 40), "UNDO", "undo", GREY, not history.is_empty())
-		button(Rect2(186, 530, 150, 40), "SURE?" if sure == "restart" else "RESTART", "restart", RED.darkened(0.3) if sure == "restart" else GREY)
-		button(Rect2(24, 580, 150, 40), hint_label, "hint", Color("4a6b4d"))
+			words(494 + shift_b.y, "CLEAR THE WAY, THEN" if level == 0 else "CARS ONLY MOVE THE", 12, Color.WHITE, shift_b.x)
+			words(514 + shift_b.y, "DRIVE THE BOXED CAR OUT" if level == 0 else "WAY THEY ARE POINTING", 12, Color.WHITE, shift_b.x)
+		button(moved(24, 530, 150, 40, shift_b), "UNDO", "undo", GREY, not history.is_empty())
+		button(moved(186, 530, 150, 40, shift_b), "SURE?" if sure == "restart" else "RESTART", "restart", RED.darkened(0.3) if sure == "restart" else GREY)
+		button(moved(24, 580, 150, 40, shift_b), hint_label, "hint", Color("4a6b4d"))
 		var out := leave_action()
 		if banner_time > 0.0:
-			words(496 if level >= 2 or mode != "classic" else 484, banner, 11, Color(GOLD, minf(1.0, banner_time)))
-		button(Rect2(186, 580, 150, 40), "SURE?" if sure == out else ("EDIT" if out == "editor" else out.to_upper()), out, RED.darkened(0.3) if sure == out else GREY)
+			words((496 if level >= 2 or mode != "classic" else 484) + shift_b.y, banner, 11, Color(GOLD, minf(1.0, banner_time)), shift_b.x)
+		button(moved(186, 580, 150, 40, shift_b), "SURE?" if sure == out else ("EDIT" if out == "editor" else out.to_upper()), out, RED.darkened(0.3) if sure == out else GREY)
 
 func draw_won() -> void:
 	draw_backdrop()
@@ -2671,10 +2714,10 @@ func draw_won() -> void:
 		draw_star(Vector2(120 + s * 60, 250), 26, stars_shown > s)
 	if mode == "daily":
 		if new_car < 0:
-			draw_star_grid(522)
+			draw_star_grid(522 + shift_c.y)
 		var clock_now := Time.get_time_dict_from_system()
 		var minutes: int = 24 * 60 - int(clock_now.hour) * 60 - int(clock_now.minute)
-		words(596, "NEXT JAM IN %dH %02dM" % [int(minutes / 60.0), minutes % 60], 9, DIM)
+		words(596 + shift_c.y, "NEXT JAM IN %dH %02dM" % [int(minutes / 60.0), minutes % 60], 9, DIM, shift_c.x)
 	if moves > par:
 		words(298, "%d OVER THE BEST" % (moves - par), 10, DIM)
 	elif used_hint:
@@ -2682,28 +2725,28 @@ func draw_won() -> void:
 	else:
 		words(298, "PERFECT! YOU MATCHED IT", 10, GREEN)
 	if mode == "classic":
-		button(Rect2(70, 312, 220, 42), "NEXT LEVEL" if level + 1 < book.size() and unlocked(level + 1) else "ALL LEVELS", "next", BLUE)
+		button(moved(70, 312, 220, 42, shift_b), "NEXT LEVEL" if level + 1 < book.size() and unlocked(level + 1) else "ALL LEVELS", "next", BLUE)
 	elif mode == "practice":
-		button(Rect2(70, 312, 220, 42), "ANOTHER JAM", "another", BLUE)
+		button(moved(70, 312, 220, 42, shift_b), "ANOTHER JAM", "another", BLUE)
 	elif mode == "custom":
-		button(Rect2(70, 312, 220, 42), "COPIED!" if copied else "COPY CODE", "copy", BLUE)
+		button(moved(70, 312, 220, 42, shift_b), "COPIED!" if copied else "COPY CODE", "copy", BLUE)
 	else:
 		words(212, "STREAK %d" % streak, 12, GREEN)
-		button(Rect2(70, 312, 220, 42), "COPIED!" if copied else "COPY RESULT", "share", BLUE)
+		button(moved(70, 312, 220, 42, shift_b), "COPIED!" if copied else "COPY RESULT", "share", BLUE)
 	if new_car >= 0:
-		words(522, "NEW CAR: %s!" % CARS[new_car].name, 14, GREEN)
+		words(522 + shift_c.y, "NEW CAR: %s!" % CARS[new_car].name, 14, GREEN, shift_c.x)
 		var drive := minf(1.0, won_time / 0.8)
-		draw_set_transform(Vector2(lerpf(-60.0, 180.0, drive), 556), PI / 2)
+		draw_set_transform(Vector2(lerpf(-60.0, 180.0, drive), 556) + shift_c, PI / 2)
 		var size: Vector2 = CARS[new_car].rect.size * 5
 		draw_car_art(new_car, Rect2(-size / 2, size))
 		draw_set_transform(Vector2.ZERO)
-		button(Rect2(110, 588, 140, 36), "USE IT" if car_choice != new_car else "PICKED!", "car:%d" % new_car, BLUE)
-	button(Rect2(70, 362, 220, 42), "REPLAY FOR 3 STARS" if won_stars < 3 else "REPLAY", "restart", ORANGE if won_stars < 3 else GREY)
-	button(Rect2(70, 412, 220, 42), "WATCH BEST SOLUTION", "watch", Color("4a6b4d"))
+		button(moved(110, 588, 140, 36, shift_c), "USE IT" if car_choice != new_car else "PICKED!", "car:%d" % new_car, BLUE)
+	button(moved(70, 362, 220, 42, shift_b), "REPLAY FOR 3 STARS" if won_stars < 3 else "REPLAY", "restart", ORANGE if won_stars < 3 else GREY)
+	button(moved(70, 412, 220, 42, shift_b), "WATCH BEST SOLUTION", "watch", Color("4a6b4d"))
 	if mode == "custom" and custom_from == "editor":
-		button(Rect2(70, 462, 220, 42), "BACK TO BUILDING", "editor")
+		button(moved(70, 462, 220, 42, shift_b), "BACK TO BUILDING", "editor")
 	else:
-		button(Rect2(70, 462, 220, 42), "MENU", "menu")
+		button(moved(70, 462, 220, 42, shift_b), "MENU", "menu")
 
 # A week of daily results as a little grid of stars, today on the right.
 func draw_star_grid(y: float) -> void:
@@ -2754,7 +2797,7 @@ func _draw() -> void:
 			button(Rect2(70, 340, 220, 48), "PLAY AGAIN", "valet", ORANGE)
 			button(Rect2(70, 404, 220, 48), "MENU", "menu")
 	if fade > 0.0:
-		draw_rect(Rect2(0, 0, 360, 640), Color(BG, fade))
+		draw_rect(screen_rect(), Color(BG, fade))
 	draw_trail()
 	for s in sparks:
 		draw_rect(Rect2(s[0], Vector2(5, 5)), Color(s[2], minf(1.0, s[3])))
