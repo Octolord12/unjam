@@ -67,6 +67,17 @@ const WIDE := {
 	"play": [Rect2(0, 136, 720, 352), Vector2(366, 130), Vector2(366, -160), Vector2.ZERO],
 	"replay": [Rect2(0, 136, 720, 352), Vector2(366, 130), Vector2(366, -160), Vector2.ZERO],
 	"won": [Rect2(0, 100, 720, 360), Vector2.ZERO, Vector2(360, -130), Vector2(0, -190)],
+	"levels": [Rect2(0, 80, 720, 464), Vector2.ZERO, Vector2(360, 150), Vector2(360, -230)],
+	"shop": [Rect2(0, 44, 720, 370), Vector2.ZERO, Vector2(360, -250), Vector2.ZERO],
+	"style": [Rect2(0, 96, 720, 420), Vector2(0, 170), Vector2(360, -50), Vector2(0, -200)],
+	"garage": [Rect2(0, 40, 720, 380), Vector2(0, 90), Vector2(360, -120), Vector2(0, -220)],
+	"collection": [Rect2(0, 24, 720, 342), Vector2.ZERO, Vector2(360, -300), Vector2.ZERO],
+	"stats": [Rect2(0, 36, 720, 360), Vector2.ZERO, Vector2(360, -300), Vector2.ZERO],
+	"pick": [Rect2(0, 100, 720, 310), Vector2(0, 130), Vector2(360, -60), Vector2(0, -230)],
+	"code": [Rect2(0, 36, 720, 330), Vector2(0, 40), Vector2(360, -250), Vector2.ZERO],
+	"editor": [Rect2(0, 136, 720, 352), Vector2(360, 130), Vector2(360, -226), Vector2.ZERO],
+	"pause": [Rect2(0, 170, 360, 290), Vector2.ZERO, Vector2.ZERO, Vector2.ZERO],
+	"over": [Rect2(0, 110, 720, 300), Vector2.ZERO, Vector2(0, -150), Vector2(360, -190)],
 }
 # Valet ranks by customers served over all shifts.
 const RANKS := [[0, "TRAINEE"], [10, "ATTENDANT"], [30, "VALET"], [75, "HEAD VALET"], [150, "PARKING LEGEND"]]
@@ -203,6 +214,7 @@ var shift_a := Vector2.ZERO  # how far each block of a screen moves on a wide wi
 var shift_b := Vector2.ZERO
 var shift_c := Vector2.ZERO
 var wide := false
+var block := Vector2.ZERO     # where the block being drawn has been moved to
 
 var custom_data := {}       # the built or shared puzzle being played
 var custom_from := "editor" # where leaving a custom jam goes
@@ -1656,11 +1668,13 @@ func draw_item(kind: String, id: String, at: Vector2, lit: bool = true) -> void:
 				draw_rect(Rect2(at + Vector2(-24, -12 + i * tall), Vector2(48, tall)), dim if not lit else colours[i])
 
 func draw_style() -> void:
+	use_block(shift_a)
 	words(46, "STYLE SHOP", 18, GOLD)
 	words(74, "TIP JAR $%d" % wallet, 14, GREEN)
 	words(94, "EARN TIPS IN VALET RUSH", 9, DIM)
 	for i in 3:
 		button(Rect2(24 + i * 106, 108, 100, 34), ["PAINT", "HORNS", "EXITS"][i], "tab:%d" % i, BLUE if style_tab == i else GREY)
+	use_block(shift_b)
 	var kind: String = STYLE_KINDS[style_tab]
 	for i in STYLE[kind].size():
 		var item: Array = STYLE[kind][i]
@@ -1670,7 +1684,7 @@ func draw_style() -> void:
 		draw_item(kind, id, Vector2(58, y + 31))
 		words(y + 36, item[1], 10, Color.WHITE, 90, 140, HORIZONTAL_ALIGNMENT_LEFT)
 		if kind == "horn" and id != "":
-			buttons.append([Rect2(24, y, 200, 62), "hear:" + id])
+			buttons.append([Rect2(Vector2(24, y) + block, Vector2(200, 62)), "hear:" + id])
 		var label := "BUY $%d" % item[2]
 		var colour := ORANGE
 		if worn[kind] == id:
@@ -1682,6 +1696,7 @@ func draw_style() -> void:
 		button(Rect2(232, y + 12, 96, 38), label, "style:%s:%s" % [kind, id], colour, has_style(kind, id) or wallet >= item[2])
 	if kind == "horn":
 		words(512, "TAP A HORN TO HEAR IT", 9, DIM)
+	use_block(shift_c)
 	button(Rect2(90, 576, 180, 44), "BACK", "shop")
 
 # Everything bought so far, hung up in your own garage.
@@ -1689,7 +1704,9 @@ func draw_collection() -> void:
 	words(46, "MY GARAGE", 18, GOLD)
 	words(72, "%d/%d COLLECTED" % [owned.size(), style_total()], 10, GREEN if owned.size() == style_total() else DIM)
 	draw_rect(Rect2(12, 86, 336, 270), Color("2a2f3a"))
+	use_block(shift_b)
 	draw_rect(Rect2(12, 356, 336, 208), Color("3a3f4a"))
+	use_block(Vector2.ZERO)
 	var titles := {"horn": [104, "HORNS"], "exit": [190, "EXITS"], "paint": [276, "PAINT JOBS"]}
 	for kind in titles:
 		words(titles[kind][0], titles[kind][1], 9, DIM, 24, 312, HORIZONTAL_ALIGNMENT_LEFT)
@@ -1710,8 +1727,9 @@ func draw_collection() -> void:
 			# Tapping the one that is on takes it off again.
 			if worn[kind] == id:
 				action = "style:%s:" % kind
-			buttons.append([slot, action if has else "tab:%d" % STYLE_KINDS.find(kind)])
+			buttons.append([Rect2(slot.position + block, slot.size), action if has else "tab:%d" % STYLE_KINDS.find(kind)])
 	# Your car, parked in the middle of it all.
+	use_block(shift_b)
 	words(386, "YOUR CAR", 9, DIM)
 	for x in [118.0, 236.0]:
 		draw_rect(Rect2(x, 398, 6, 150), GOLD)
@@ -1915,16 +1933,21 @@ func release() -> void:
 func words(y: float, text: String, size: int = 10, color: Color = Color.WHITE, x: float = 0.0, width: float = 360.0, align := HORIZONTAL_ALIGNMENT_CENTER) -> void:
 	draw_string(FONT, Vector2(x, y), text, align, width, maxi(size, 10), color)
 
+# Draws what follows moved over by this much, buttons included.
+func use_block(by: Vector2) -> void:
+	block = by
+	draw_set_transform(by)
+
 func button(rect: Rect2, label: String, action: String, color: Color = GREY, enabled: bool = true) -> void:
 	var fill := color if enabled else Color("2b2f38")
-	if enabled and rect.has_point(get_local_mouse_position()):
+	if enabled and rect.has_point(get_local_mouse_position() - block):
 		fill = fill.lightened(0.12)
 	draw_rect(Rect2(rect.position + Vector2(0, 3), rect.size), Color(0, 0, 0, 0.35))
 	draw_rect(rect, fill)
 	draw_rect(rect, Color(1, 1, 1, 0.15), false, 2.0)
 	words(rect.position.y + rect.size.y / 2 + 5, label, 10, Color.WHITE if enabled else Color("5c6370"), rect.position.x, rect.size.x)
 	if enabled:
-		buttons.append([rect, action])
+		buttons.append([Rect2(rect.position + block, rect.size), action])
 
 func draw_star(at: Vector2, radius: float, lit: bool) -> void:
 	var points := PackedVector2Array()
@@ -2406,10 +2429,12 @@ func draw_week(y: float) -> void:
 			draw_rect(at.grow(2), Color.WHITE, false, 1.0)
 
 func draw_garage() -> void:
+	use_block(shift_a)
 	words(52, "GARAGE", 18, GOLD)
 	words(80, "YOUR CAR IN LEVELS AND DAILY", 9, DIM)
 	words(98, "%d STARS" % total_stars(), 9, DIM)
 	button(Rect2(90, 112, 180, 40), "ANY CAR", "car:-1", BLUE if car_choice < 0 else GREY)
+	use_block(shift_b)
 	for i in CARS.size():
 		var rect := Rect2(24 + (i % 2) * 162, 170 + floorf(i / 2.0) * 92, 150, 80)
 		var open := car_unlocked(i)
@@ -2419,15 +2444,19 @@ func draw_garage() -> void:
 		words(rect.position.y + 36, CARS[i].name, 9, Color.WHITE if open else DIM, rect.position.x + 60, 88)
 		if not open:
 			words(rect.position.y + 58, "%d STARS" % UNLOCK[i], 8, DIM, rect.position.x + 60, 88)
+	use_block(shift_c)
 	button(Rect2(24, 560, 150, 44), "BACK", "menu")
 	button(Rect2(186, 560, 150, 44), "COLLECTION", "collection", Color("6b4d8a"))
 
 func draw_pick() -> void:
+	use_block(shift_a)
 	words(100, "PRACTICE", 22, GOLD)
 	words(140, "NO CLOCK. FRESH JAMS.", 10, DIM)
+	use_block(shift_b)
 	for t in TIERS.size():
 		var moves_needed: String = ["2-4", "5-7", "8-10", "11-13"][t]
 		button(Rect2(70, 180 + t * 70, 220, 52), "%s  %s MOVES" % [TIERS[t], moves_needed], "practice:%d" % t, [GREEN.darkened(0.35), BLUE, ORANGE, RED.darkened(0.35)][t])
+	use_block(shift_c)
 	button(Rect2(90, 560, 180, 44), "BACK", "menu")
 
 func draw_stats() -> void:
@@ -2445,6 +2474,7 @@ func draw_stats() -> void:
 	for i in rows.size():
 		words(130 + i * 34, rows[i][0], 10, DIM, 36, 200, HORIZONTAL_ALIGNMENT_LEFT)
 		words(130 + i * 34, rows[i][1], 10, Color.WHITE, 124, 200, HORIZONTAL_ALIGNMENT_RIGHT)
+	use_block(shift_b)
 	button(Rect2(70, 420, 220, 44), "SCREEN SHAKE ON" if shake_on else "SCREEN SHAKE OFF", "shake")
 	button(Rect2(70, 478, 220, 44), "TAP AGAIN TO ERASE" if confirm_reset else "RESET PROGRESS", "reset", RED.darkened(0.3) if confirm_reset else GREY)
 	button(Rect2(90, 560, 180, 44), "BACK", "menu")
@@ -2462,7 +2492,7 @@ func draw_howto() -> void:
 		["BEAT THE CLOCK WHILE NEW", false], ["CARS PULL IN. QUICK EXITS", false], ["MULTIPLY YOUR TIPS.", false], ["3 MISSES ENDS THE SHIFT.", false],
 	]
 	if not DisplayServer.is_touchscreen_available():
-		lines += [["", false], ["KEYS", true], ["ARROWS MOVE, TAB PICKS", false], ["H HINT  Z UNDO  P PAUSE", false]]
+		lines += [["", false], ["KEYS", true], ["ARROWS MOVE, TAB PICKS", false], ["H HINT Z UNDO R RESET P PAUSE", false]]
 	if page == 1:
 		lines = [
 			["SPECIAL PIECES", true],
@@ -2490,10 +2520,12 @@ func floor_top(n: int) -> float:
 # The level map is a parking garage: you climb it one floor at a time, and the
 # ramps zigzag so the road runs left to right, then back again.
 func draw_levels() -> void:
+	use_block(shift_b)
 	var tabs := ["FLOORS 1-4", "FLOORS 5-8", "FLOORS 9-11"]
 	for t in 3:
 		button(Rect2(12 + t * 113, 14, 110, 34), tabs[t], "page:%d" % t, [BLUE, ORANGE, Color("6b4d8a")][t] if page == t else GREY)
 	words(68, "%d/%d STARS" % [total_stars(), stars.size() * 3], 9, DIM)
+	use_block(shift_a)
 	var next := next_level()
 	var floors := int(book.size() / float(PER_FLOOR))
 	for n in range(page * 4, mini(page * 4 + 4, floors)):
@@ -2524,9 +2556,9 @@ func draw_levels() -> void:
 				draw_rect(rect, GOLD, false, 3.0)
 				var skin := car_choice if car_choice >= 0 else i % CARS.size()
 				var size: Vector2 = CARS[skin].rect.size * 2.6
-				draw_set_transform(rect.get_center() + Vector2(0, 2 + sin(clock * 5.0)), -PI / 2 if backwards else PI / 2)
+				draw_set_transform(block + rect.get_center() + Vector2(0, 2 + sin(clock * 5.0)), -PI / 2 if backwards else PI / 2)
 				draw_car_art(skin, Rect2(-size / 2, size))
-				draw_set_transform(Vector2.ZERO)
+				draw_set_transform(block)
 			elif stars[i] == 3:
 				draw_rect(rect, Color(GOLD, 0.5), false, 2.0)
 			for k in 3:
@@ -2552,6 +2584,7 @@ func draw_levels() -> void:
 			draw_colored_polygon(PackedVector2Array([Vector2(x, top), Vector2(x + 30, top), Vector2(x + 24, top - 14), Vector2(x + 6, top - 14)]), Color("5b6270"))
 			for k in 2:
 				draw_polyline(PackedVector2Array([Vector2(x + 9, top - 3 - k * 6), Vector2(x + 15, top - 8 - k * 6), Vector2(x + 21, top - 3 - k * 6)]), GOLD, 2.0)
+	use_block(shift_c)
 	words(548, "NEXT: %s  %d MOVES" % [level_name(next), book[next].par] if next >= 0 else "EVERY OPEN FLOOR CLEARED!", 9, DIM)
 	button(Rect2(90, 560, 180, 44), "BACK", "menu")
 
@@ -2566,6 +2599,7 @@ func draw_shop() -> void:
 	words(316, "FREE HINT  x%d" % free_hints, 12)
 	words(338, "NO TIME PENALTY", 9, DIM)
 	button(Rect2(70, 352, 220, 46), "BUY  $%d" % HINT_COST, "buy:hint", ORANGE, free_hints < MAX_FREE_HINTS and wallet >= HINT_COST)
+	use_block(shift_b)
 	draw_star(Vector2(180, 446), 16, true)
 	words(484, "VIP CUSTOMERS PAY x%d" % VIP_PAY, 10, PURPLE)
 	words(504, "BUT THEY WON'T WAIT AS LONG", 9, DIM)
@@ -2573,6 +2607,7 @@ func draw_shop() -> void:
 	button(Rect2(90, 560, 180, 44), "BACK", "menu")
 
 func draw_editor() -> void:
+	use_block(shift_a)
 	words(34, "BUILD A JAM", 18, GOLD)
 	var good := verdict.begins_with("SOLVABLE")
 	words(70, verdict if verdict != "" else "TAP THE LOT TO PLACE", 10, GREEN if good else (DIM if verdict == "" or checker != null else RED))
@@ -2582,6 +2617,7 @@ func draw_editor() -> void:
 	elif tool == "oneway":
 		note = "TAP A LANE: > < OFF"
 	words(94, note if note != "" else "%d/%d CARS" % [draft.cars.size(), Board.MAX_VEHICLES], 9, DIM)
+	use_block(Vector2.ZERO)
 	# Borrow the lot drawing for the draft.
 	var lot = Board.new()
 	lot.load_cars(draft.cars, draft.oneway, draft.key)
@@ -2606,6 +2642,7 @@ func draw_editor() -> void:
 	puffs = held[3]
 	mode = held[4]
 	board = playing
+	use_block(shift_b)
 	var on := Color("6b4d8a")
 	var way := "DOWN" if tool_down else "ACROSS"
 	var kind: String = ["PLAIN", "LOCKED", "1-MOVE"][tool_kind]
@@ -2623,6 +2660,7 @@ func draw_editor() -> void:
 	button(Rect2(240, 600, 108, 32), "MENU", "menu")
 
 func draw_code() -> void:
+	use_block(shift_a)
 	words(60, "SHARE CODES", 18, GOLD)
 	if share_code != "":
 		words(104, "SEND THE LINK OR THIS CODE", 9, DIM)
@@ -2633,6 +2671,8 @@ func draw_code() -> void:
 			words(y, "-".join(groups.slice(i, i + 3)), 12, Color.WHITE)
 			y += 20
 		button(Rect2(110, 240, 140, 36), "COPY LINK", "copy", ORANGE)
+	use_block(shift_b)
+	code_box.position = Vector2(24, 330) + shift_b
 	words(314, "GOT A CODE OR LINK? ENTER IT", 9, DIM)
 	button(Rect2(70, 380, 106, 44), "PASTE", "paste", BLUE)
 	button(Rect2(184, 380, 106, 44), "PLAY IT", "load", Color("5b7f45"))
@@ -2810,14 +2850,17 @@ func _draw() -> void:
 			if not new_best and best_tips > tips:
 				words(312, "$%d SHORT OF YOUR BEST" % (best_tips - tips), 9, DIM)
 			var r := rank()
+			use_block(shift_b)
 			words(486, RANKS[r][1], 14, GOLD)
 			if r + 1 < RANKS.size():
 				var done: float = float(lifetime - RANKS[r][0]) / (RANKS[r + 1][0] - RANKS[r][0])
 				draw_rect(Rect2(80, 498, 200, 8), GREY)
 				draw_rect(Rect2(80, 498, 200 * done, 8), GREEN)
 				words(528, "%d MORE FOR %s" % [RANKS[r + 1][0] - lifetime, RANKS[r + 1][1]], 9, DIM)
+			use_block(shift_c)
 			button(Rect2(70, 340, 220, 48), "PLAY AGAIN", "valet", ORANGE)
 			button(Rect2(70, 404, 220, 48), "MENU", "menu")
+	use_block(Vector2.ZERO)
 	if fade > 0.0:
 		draw_rect(screen_rect(), Color(BG, fade))
 	draw_trail()
